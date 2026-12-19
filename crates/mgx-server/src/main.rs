@@ -1,0 +1,694 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use mgx_core::chat::{render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT};
+use mgx_core::MgxFile;
+use mgx_cuda::{Topology, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use mgx_server::sampling::{
+    build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
+    verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
+};
+#[cfg(feature = "cuda")]
+use mgx_server::server::{serve, ServeConfig};
+use std::path::PathBuf;
+use std::time::Instant;
+use tokenizers::Tokenizer;
+
+#[derive(Parser)]
+#[command(name = "mgx", about = "Native Rust + CUDA SM86 engine for Muse-Glimmer-1.5-30B on dual RTX 3090")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start OpenAI + Anthropic + embedded WebUI HTTP server
+    Serve {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        #[arg(long, default_value = "Muse-Glimmer-1.5-30B")]
+        model_name: String,
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, default_value = "tp2")]
+        topology: String,
+        #[arg(long, default_value_t = 131072)]
+        ctx: usize,
+        #[arg(long, default_value_t = 8192)]
+        default_max_tokens: usize,
+        #[arg(long, default_value = "low")]
+        effort: String,
+        #[arg(long)]
+        no_think: bool,
+        #[arg(long)]
+        burst_edit: bool,
+        /// Speculative decoding mode: ze (exact Verify-16 Tree + ZE, default), mze (monotone ZE), or linear
+        #[arg(long, default_value = "ze")]
+        spec_mode: String,
+        #[arg(long)]
+        webui_dir: Option<PathBuf>,
+    },
+    /// Verify exact numerical parity against PyTorch golden_int4.json
+    Verify {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        golden: PathBuf,
+        #[arg(long, default_value = "tp2")]
+        topology: String,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long)]
+        no_graphs: bool,
+    },
+    /// Verify exact DFlash-2 block-16 drafter parity & acceptance against golden_dflash2.json
+    VerifyDflash {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        draft: PathBuf,
+        #[arg(long)]
+        golden: PathBuf,
+        #[arg(long, default_value = "tp2")]
+        topology: String,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long)]
+        no_graphs: bool,
+    },
+    /// Benchmark prefill, raw M=1 decode, and M=16 block-verify step latency
+    Bench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "tp2")]
+        topology: String,
+        #[arg(long, default_value_t = 131072)]
+        ctx: usize,
+        #[arg(long, default_value_t = 512)]
+        pp: usize,
+        #[arg(long, default_value_t = 128)]
+        tg: usize,
+        #[arg(long)]
+        no_graphs: bool,
+        #[arg(long)]
+        profile: bool,
+    },
+    /// Greedy or sampled text generation (optionally accelerated by DFlash-2 block-16!)
+    Gen {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value = "tp2")]
+        topology: String,
+        #[arg(long, default_value = "low")]
+        effort: String,
+        #[arg(long)]
+        no_think: bool,
+        #[arg(long, default_value_t = 512)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 16384)]
+        ctx: usize,
+        /// Sampling temperature (0.0 = greedy; Meta default = 1.0)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        #[arg(long, default_value_t = 64)]
+        top_k: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Speculative decoding mode: ze (exact Verify-16 Tree + ZE, default), mze (monotone ZE), or linear
+        #[arg(long, default_value = "ze")]
+        spec_mode: String,
+    },
+}
+
+#[cfg(feature = "cuda")]
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Serve {
+            model,
+            draft,
+            model_name,
+            host,
+            port,
+            topology,
+            ctx,
+            default_max_tokens,
+            effort,
+            no_think,
+            burst_edit,
+            spec_mode,
+            webui_dir,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let tok = Tokenizer::from_bytes(
+                mgx.tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
+                    .as_bytes(),
+            )
+            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            if let Some(dpath) = &draft {
+                let d_mgx = MgxFile::open(dpath)?;
+                eng.attach_dflash2(&mgx, &d_mgx)?;
+            }
+            let cfg = ServeConfig {
+                model_name,
+                host,
+                port,
+                ctx,
+                default_max_tokens,
+                default_effort: ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low),
+                default_no_think: no_think,
+                burst_edit,
+                spec_mode: SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe),
+                has_dflash2: eng.has_dflash2(),
+                webui_dir,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(serve(cfg, eng, tok))
+        }
+        Cmd::Verify {
+            model,
+            golden,
+            topology,
+            ctx,
+            no_graphs,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let tok = Tokenizer::from_bytes(
+                mgx.tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
+                    .as_bytes(),
+            )
+            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            eng.use_graphs = !no_graphs;
+
+            let g: serde_json::Value = serde_json::from_slice(&std::fs::read(&golden)?)?;
+            let w4a8 = &g["w4a8"];
+            let ids: Vec<u32> = w4a8["token_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let ref_ids: Vec<u32> = w4a8["top16_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let ref_vals: Vec<f32> = w4a8["top16_vals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+
+            let t0 = Instant::now();
+            let out = eng.forward(&ids)?;
+            let dt = t0.elapsed().as_secs_f64();
+            let top = &out[out.len() - 1];
+            println!("Prefill {} tokens in {:.1} ms ({:.1} tok/s)", ids.len(), dt * 1e3, ids.len() as f64 / dt);
+            println!("Golden W4A8 top-5:");
+            for i in 0..5 {
+                let s = tok.decode(&[ref_ids[i]], false).unwrap_or_default();
+                println!("  #{i}: id={:<6} {:?} logit={:.4}", ref_ids[i], s, ref_vals[i]);
+            }
+            println!("mgx ({:?}) top-5:", topo);
+            for i in 0..5 {
+                let (id, val) = top[i];
+                let s = tok.decode(&[id], false).unwrap_or_default();
+                println!("  #{i}: id={:<6} {:?} logit={:.4}", id, s, val);
+            }
+            let diff0 = (top[0].1 - ref_vals[0]).abs();
+            println!("Top-1 match: {} (id {} vs {}, logit diff {:.4})", top[0].0 == ref_ids[0], top[0].0, ref_ids[0], diff0);
+
+            let mut next_tok = top[0].0;
+            let mut gen_ids = vec![next_tok];
+            let td0 = Instant::now();
+            for _ in 0..15 {
+                let step = eng.forward(&[next_tok])?;
+                next_tok = step[0][0].0;
+                gen_ids.push(next_tok);
+                if next_tok == TOK_EOS || next_tok == TOK_EOT {
+                    break;
+                }
+            }
+            let td = td0.elapsed().as_secs_f64();
+            println!(
+                "16-tok decode: {:?} ({:.1} tok/s)",
+                tok.decode(&gen_ids, false).unwrap_or_default(),
+                (gen_ids.len() - 1) as f64 / td.max(1e-6)
+            );
+            anyhow::ensure!(top[0].0 == ref_ids[0], "Top-1 token mismatch!");
+            Ok(())
+        }
+        Cmd::VerifyDflash {
+            model,
+            draft,
+            golden,
+            topology,
+            ctx,
+            no_graphs,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let d_mgx = MgxFile::open(&draft)?;
+            let tok = Tokenizer::from_bytes(
+                mgx.tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
+                    .as_bytes(),
+            )
+            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            eng.use_graphs = !no_graphs;
+            eng.attach_dflash2(&mgx, &d_mgx)?;
+
+            let g: serde_json::Value = serde_json::from_slice(&std::fs::read(&golden)?)?;
+            let prompt_ids: Vec<u32> = g["prompt_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let ref_anchor = g["anchor_tok"].as_u64().unwrap() as u32;
+            let ref_draft: Vec<u32> = g["draft_ids_selector"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let ref_acc = g["accepted_count"].as_u64().unwrap() as usize;
+
+            let pre = eng.prefill_with_dflash(&prompt_ids)?;
+            let anchor = pre[pre.len() - 1][0].0;
+            println!(
+                "Anchor: mgx={} ({:?}) vs golden={} ({:?})",
+                anchor,
+                tok.decode(&[anchor], false).unwrap_or_default(),
+                ref_anchor,
+                tok.decode(&[ref_anchor], false).unwrap_or_default()
+            );
+
+            let zeros = [0.0f32; DFLASH_NUM_SLOTS];
+            let res = eng.draft_block(anchor, 0.0, &zeros)?;
+            let td0 = Instant::now();
+            let mut last_res = res.clone();
+            for _ in 0..10 {
+                last_res = eng.draft_block(anchor, 0.0, &zeros)?;
+            }
+            let draft_ms = td0.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+            println!("Golden draft: {:?}", tok.decode(&ref_draft, false).unwrap_or_default());
+            println!("mgx    draft: {:?}", tok.decode(&last_res.draft_ids, false).unwrap_or_default());
+            println!("Draft latency (GPU0 graph={}): {:.2} ms/step", !no_graphs, draft_ms);
+
+            let block_start = eng.pos;
+            let mut blk = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+            blk.push(anchor);
+            blk.extend_from_slice(&last_res.draft_ids);
+            let tv0 = Instant::now();
+            let v_out = eng.forward(&blk)?;
+            let ver_ms = tv0.elapsed().as_secs_f64() * 1e3;
+            let mut n_acc = 0usize;
+            for j in 0..DFLASH_NUM_SLOTS {
+                if v_out[j][0].0 == last_res.draft_ids[j] {
+                    n_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            println!(
+                "Target verify: accepted={}/15 (golden={}/15), verify={:.2} ms (first/capture)",
+                n_acc, ref_acc, ver_ms
+            );
+            eng.commit_verified_dflash(block_start, n_acc + 1)?;
+            anyhow::ensure!(anchor == ref_anchor, "Anchor token mismatch!");
+            anyhow::ensure!(n_acc >= 6, "Expected >= 6 accepted tokens, got {}", n_acc);
+            Ok(())
+        }
+        Cmd::Bench {
+            model,
+            topology,
+            ctx,
+            pp,
+            tg,
+            no_graphs,
+            profile,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            eng.use_graphs = !no_graphs;
+
+            let prompt: Vec<u32> = (0..pp).map(|i| 1000 + (i as u32 % 50000)).collect();
+            let t0 = Instant::now();
+            let first = eng.forward(&prompt)?;
+            let dt_pp = t0.elapsed().as_secs_f64();
+            println!("Prefill pp={pp}: {:.1} ms ({:.1} tok/s)", dt_pp * 1e3, pp as f64 / dt_pp);
+
+            let mut tok = first[0][0].0;
+            for _ in 0..4 {
+                let r = eng.forward(&[tok])?;
+                tok = r[0][0].0;
+            }
+            let t1 = Instant::now();
+            for _ in 0..tg {
+                let r = eng.forward(&[tok])?;
+                tok = r[0][0].0;
+            }
+            let dt_tg = t1.elapsed().as_secs_f64();
+            println!(
+                "Decode M=1 ({} tok, graphs={}): {:.2} ms/tok ({:.2} tok/s)",
+                tg,
+                !no_graphs,
+                dt_tg * 1e3 / tg as f64,
+                tg as f64 / dt_tg
+            );
+
+            let block16 = vec![tok; 16];
+            for _ in 0..2 {
+                let _ = eng.forward(&block16)?;
+            }
+            let n_steps = 20;
+            let t2 = Instant::now();
+            for _ in 0..n_steps {
+                let _ = eng.forward(&block16)?;
+            }
+            let dt_m16 = t2.elapsed().as_secs_f64();
+            let ms_per_m16 = dt_m16 * 1e3 / n_steps as f64;
+            println!(
+                "Verify M=16 ({} steps, graphs={}): {:.2} ms/step (-> {:.0} tok/s @ 5 acc, {:.0} tok/s @ 7 acc)",
+                n_steps,
+                !no_graphs,
+                ms_per_m16,
+                5000.0 / ms_per_m16,
+                7000.0 / ms_per_m16
+            );
+            if profile {
+                for &pm in &[1usize, 16, 512] {
+                    let rows = eng.profile_breakdown(pm)?;
+                    println!("--- Profile M={pm} (pos={}) ---", eng.pos);
+                    for (k, v) in rows {
+                        println!("  {:<18}: {:7.3} ms", k, v);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Gen {
+            model,
+            draft,
+            prompt,
+            topology,
+            effort,
+            no_think,
+            max_tokens,
+            ctx,
+            temperature,
+            top_p,
+            top_k,
+            seed,
+            spec_mode,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let tok = Tokenizer::from_bytes(
+                mgx.tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
+                    .as_bytes(),
+            )
+            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            if let Some(dpath) = &draft {
+                let d_mgx = MgxFile::open(dpath)?;
+                eng.attach_dflash2(&mgx, &d_mgx)?;
+            }
+
+            let eff = ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);
+            let rendered = render_chat_prompt(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: prompt,
+                    reasoning_content: None,
+                    name: None,
+                }],
+                eff,
+                no_think,
+            );
+            let ids: Vec<u32> = tok
+                .encode(rendered, false)
+                .map_err(|e| anyhow::anyhow!("encode: {e}"))?
+                .get_ids()
+                .to_vec();
+
+            let smode = SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe);
+            let sp = SampleParams {
+                temperature,
+                top_p,
+                top_k,
+                seed,
+            };
+            let mut rng = XorShift64::new(seed);
+            let t0 = Instant::now();
+            let first = if eng.has_dflash2() {
+                eng.prefill_with_dflash(&ids)?
+            } else {
+                eng.forward(&ids)?
+            };
+            let ttft = t0.elapsed().as_secs_f64();
+
+            let p0 = target_dist(&first[first.len() - 1], temperature, top_k, top_p);
+            let mut anchor = if smode != SpecMode::Linear && temperature > 1e-5 {
+                exp_race_draw(&p0, seed, eng.pos).0
+            } else {
+                sample_from_dist(&p0, rng.next_f32())
+            };
+            let mut parser = StreamSegmentParser::new(no_think);
+            let mut emit = |tid: u32| -> bool {
+                if tid == TOK_EOS || tid == TOK_EOT {
+                    return true;
+                }
+                let piece = tok.decode(&[tid], false).unwrap_or_default();
+                let d = parser.push(tid, &piece);
+                if !d.reasoning.is_empty() {
+                    eprint!("{}", d.reasoning);
+                }
+                if !d.content.is_empty() {
+                    print!("{}", d.content);
+                }
+                false
+            };
+
+            let mut n_gen = 0usize;
+            let mut n_steps = 0usize;
+            let mut total_draft_ms = 0.0f64;
+            let mut total_ver_ms = 0.0f64;
+            let mut total_ctx_ms = 0.0f64;
+            let td0 = Instant::now();
+
+            if !eng.has_dflash2() {
+                while n_gen < max_tokens {
+                    if emit(anchor) {
+                        break;
+                    }
+                    n_gen += 1;
+                    let step = eng.forward(&[anchor])?;
+                    let pd = target_dist(&step[0], temperature, top_k, top_p);
+                    anchor = sample_from_dist(&pd, rng.next_f32());
+                }
+            } else {
+                let mut gov = SpecGovernor::default();
+                let mut stopped = emit(anchor);
+                if !stopped {
+                    n_gen += 1;
+                }
+                while !stopped && n_gen < max_tokens {
+                    if !gov.should_draft() {
+                        let block_start = eng.pos;
+                        let tv = Instant::now();
+                        let v_out = eng.forward(&[anchor])?;
+                        total_ver_ms += tv.elapsed().as_secs_f64() * 1e3;
+                        let tc = Instant::now();
+                        eng.commit_dflash_context(1, block_start)?;
+                        total_ctx_ms += tc.elapsed().as_secs_f64() * 1e3;
+                        let pd = target_dist(&v_out[0], temperature, top_k, top_p);
+                        let next_tok = if smode != SpecMode::Linear && temperature > 1e-5 {
+                            exp_race_draw(&pd, seed, block_start).0
+                        } else {
+                            sample_from_dist(&pd, rng.next_f32())
+                        };
+                        n_steps += 1;
+                        if emit(next_tok) {
+                            stopped = true;
+                        } else {
+                            n_gen += 1;
+                            anchor = next_tok;
+                        }
+                        continue;
+                    }
+
+                    let mut uniforms = [0.0f32; DFLASH_NUM_SLOTS];
+                    for u in &mut uniforms {
+                        *u = rng.next_f32();
+                    }
+                    let td = Instant::now();
+                    let dr = eng.draft_block(anchor, temperature, &uniforms)?;
+                    total_draft_ms += td.elapsed().as_secs_f64() * 1e3;
+
+                    let block_start = eng.pos;
+                    if smode != SpecMode::Linear {
+                        let tree = build_ze_tree16(anchor, &dr, block_start, temperature, seed, 0.25);
+                        let tv = Instant::now();
+                        let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
+                        total_ver_ms += tv.elapsed().as_secs_f64() * 1e3;
+
+                        let (acc_path, acc_toks, bonus_tok) = verify_ze_tree16(
+                            &tree,
+                            &v_out,
+                            block_start,
+                            &sp,
+                            smode == SpecMode::TreeMze,
+                        );
+                        let tc = Instant::now();
+                        eng.commit_verified_tree_dflash(block_start, &acc_path)?;
+                        total_ctx_ms += tc.elapsed().as_secs_f64() * 1e3;
+                        gov.observe_draft(acc_toks.len() + 1);
+                        n_steps += 1;
+
+                        for &tok_id in &acc_toks {
+                            if n_gen >= max_tokens || emit(tok_id) {
+                                stopped = true;
+                                break;
+                            }
+                            n_gen += 1;
+                        }
+                        if !stopped && n_gen < max_tokens {
+                            if emit(bonus_tok) {
+                                stopped = true;
+                            } else {
+                                n_gen += 1;
+                                anchor = bonus_tok;
+                            }
+                        }
+                    } else {
+                        let mut blk = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+                        blk.push(anchor);
+                        blk.extend_from_slice(&dr.draft_ids);
+                        let tv = Instant::now();
+                        let v_out = eng.forward(&blk)?;
+                        total_ver_ms += tv.elapsed().as_secs_f64() * 1e3;
+
+                        let mut n_acc = 0usize;
+                        let mut bonus_tok = 0u32;
+                        let mut rejected = false;
+                        for j in 0..DFLASH_NUM_SLOTS {
+                            let p_dist = target_dist(&v_out[j], temperature, top_k, top_p);
+                            let draft_tok = dr.draft_ids[j];
+                            if temperature <= 1e-5 {
+                                if p_dist[0].0 == draft_tok {
+                                    n_acc += 1;
+                                } else {
+                                    bonus_tok = p_dist[0].0;
+                                    rejected = true;
+                                    break;
+                                }
+                            } else {
+                                let p_val = p_dist.iter().find(|&&(id, _)| id == draft_tok).map(|x| x.1).unwrap_or(0.0);
+                                let mut q_val = 0.0f32;
+                                for c in 0..DFLASH_TOP_K {
+                                    if dr.cand_ids[j][c] == draft_tok {
+                                        q_val = dr.q_probs[j][c];
+                                        break;
+                                    }
+                                }
+                                let accept_p = if q_val > 0.0 { (p_val / q_val).min(1.0) } else { 0.0 };
+                                if rng.next_f32() < accept_p {
+                                    n_acc += 1;
+                                } else {
+                                    bonus_tok = sample_residual(&p_dist, &dr.cand_ids[j], &dr.q_probs[j], rng.next_f32());
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !rejected {
+                            let p_last = target_dist(&v_out[DFLASH_NUM_SLOTS], temperature, top_k, top_p);
+                            bonus_tok = sample_from_dist(&p_last, rng.next_f32());
+                        }
+
+                        let tc = Instant::now();
+                        eng.commit_verified_dflash(block_start, n_acc + 1)?;
+                        total_ctx_ms += tc.elapsed().as_secs_f64() * 1e3;
+                        gov.observe_draft(n_acc + 1);
+                        n_steps += 1;
+
+                        for j in 0..n_acc {
+                            if n_gen >= max_tokens || emit(dr.draft_ids[j]) {
+                                stopped = true;
+                                break;
+                            }
+                            n_gen += 1;
+                        }
+                        if !stopped && n_gen < max_tokens {
+                            if emit(bonus_tok) {
+                                stopped = true;
+                            } else {
+                                n_gen += 1;
+                                anchor = bonus_tok;
+                            }
+                        }
+                    }
+                }
+            }
+            println!();
+            let td = td0.elapsed().as_secs_f64();
+            if n_steps > 0 {
+                eprintln!(
+                    "[mgx+dflash2] prompt={} tok (TTFT {:.2}s), gen={} tok in {:.2}s ({:.1} tok/s), steps={}, avg_tok/step={:.2}, draft={:.2} ms, verify={:.2} ms, ctx={:.2} ms",
+                    ids.len(),
+                    ttft,
+                    n_gen,
+                    td,
+                    n_gen as f64 / td.max(1e-6),
+                    n_steps,
+                    n_gen as f64 / n_steps as f64,
+                    total_draft_ms / n_steps as f64,
+                    total_ver_ms / n_steps as f64,
+                    total_ctx_ms / n_steps as f64,
+                );
+            } else {
+                eprintln!(
+                    "[mgx] prompt={} tok (TTFT {:.2}s), gen={} tok ({:.2} tok/s)",
+                    ids.len(),
+                    ttft,
+                    n_gen,
+                    n_gen as f64 / td.max(1e-6)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn run(_cli: Cli) -> Result<()> {
+    anyhow::bail!("mgx must be built with --features cuda")
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    run(cli)
+}

@@ -1,0 +1,14 @@
+[package]
+name = "mgx-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+memmap2 = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+rayon = "1"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }

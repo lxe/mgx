@@ -1,0 +1,7 @@
+/target
+**/*.mgx
+**/*.bin
+**/*.safetensors
+**/*.log
+**/__pycache__
+.DS_Store

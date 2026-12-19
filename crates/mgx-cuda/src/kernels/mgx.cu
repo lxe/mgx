@@ -1,0 +1,6 @@
+#include "common.cuh"
+#include "fq4.cuh"
+#include "q2_head.cuh"
+#include "attn.cuh"
+#include "tp2.cuh"
+#include "dflash2.cuh"

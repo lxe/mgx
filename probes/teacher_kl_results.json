@@ -1,0 +1,24 @@
+{
+  "n_tokens": 368,
+  "bf16_ppl": 3.3597,
+  "candidates": {
+    "int4_w4a8": {
+      "kl_div": 0.088615,
+      "top1_pct": 91.55,
+      "ppl": 3.2675,
+      "delta_ppl": -0.0922
+    },
+    "int4_w4a16": {
+      "kl_div": 0.072469,
+      "top1_pct": 92.37,
+      "ppl": 3.3229,
+      "delta_ppl": -0.0367
+    },
+    "nvfp4": {
+      "kl_div": 0.040461,
+      "top1_pct": 94.55,
+      "ppl": 3.4706,
+      "delta_ppl": 0.1109
+    }
+  }
+}

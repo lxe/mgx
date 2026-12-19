@@ -1,0 +1,1177 @@
+//! Production HTTP server for `mgx serve`:
+//! - OpenAI `/v1/chat/completions`, `/v1/responses`, `/v1/models` (streaming SSE + non-streaming)
+//! - Anthropic `/v1/messages` (streaming SSE + non-streaming, `thinking` + `text` blocks)
+//! - Embedded llama.cpp WebUI (`webui/dist` via `rust-embed`) + `/props`, `/slots`, `/health`
+//! - Dedicated GPU worker thread with exact KV prefix reuse + DFlash-2 Block-16 + `--burst-edit`
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use mgx_core::chat::{
+    render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT,
+};
+use mgx_cuda::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokenizers::Tokenizer;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::sampling::{
+    build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
+    verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
+};
+use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
+
+#[derive(RustEmbed)]
+#[folder = "webui/dist"]
+struct EmbeddedAssets;
+
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    pub model_name: String,
+    pub host: String,
+    pub port: u16,
+    pub ctx: usize,
+    pub default_max_tokens: usize,
+    pub default_effort: ReasoningEffort,
+    pub default_no_think: bool,
+    pub burst_edit: bool,
+    pub spec_mode: SpecMode,
+    pub has_dflash2: bool,
+    pub webui_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveStats {
+    state: &'static str,
+    prompt_tokens: usize,
+    cached_prompt_tokens: usize,
+    decoded_tokens: usize,
+    prefill_tok_per_sec: f64,
+    decode_tok_per_sec: f64,
+    avg_tok_per_step: f64,
+    total_tokens_served: usize,
+    total_requests: usize,
+}
+
+enum StreamEvent {
+    Delta { reasoning: String, content: String },
+    Done {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        completion_tokens: usize,
+        prefill_ms: f64,
+        decode_ms: f64,
+        avg_tok_per_step: f64,
+        finish_reason: &'static str,
+    },
+    Error(String),
+}
+
+struct GenJob {
+    prompt_ids: Vec<u32>,
+    max_tokens: usize,
+    no_think: bool,
+    params: SampleParams,
+    stop: Vec<String>,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+}
+
+struct AppState {
+    cfg: ServeConfig,
+    tok: Arc<Tokenizer>,
+    job_tx: mpsc::UnboundedSender<GenJob>,
+    stats: Arc<Mutex<LiveStats>>,
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn req_id(prefix: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{n}", unix_ts())
+}
+
+/// Spawn the dedicated OS thread owning `MgxEngine` (CUDA contexts are thread-affine).
+fn spawn_engine_worker(
+    mut eng: MgxEngine,
+    tok: Arc<Tokenizer>,
+    burst_edit: bool,
+    spec_mode: SpecMode,
+    stats: Arc<Mutex<LiveStats>>,
+) -> mpsc::UnboundedSender<GenJob> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<GenJob>();
+    std::thread::spawn(move || {
+        let mut cached_tokens: Vec<u32> = Vec::new();
+        let mut suffix_drafter = SuffixDrafterV5::new(tok.clone());
+        while let Some(job) = rx.blocking_recv() {
+            let res = run_single_job(
+                &mut eng,
+                &tok,
+                burst_edit,
+                spec_mode,
+                &mut cached_tokens,
+                &mut suffix_drafter,
+                &stats,
+                &job,
+            );
+            if let Err(e) = res {
+                let _ = job.tx.send(StreamEvent::Error(format!("{e:#}")));
+            }
+            if let Ok(mut st) = stats.lock() {
+                st.state = "idle";
+            }
+        }
+    });
+    tx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_job(
+    eng: &mut MgxEngine,
+    tok: &Tokenizer,
+    burst_edit: bool,
+    spec_mode: SpecMode,
+    cached_tokens: &mut Vec<u32>,
+    suffix_drafter: &mut SuffixDrafterV5,
+    stats: &Arc<Mutex<LiveStats>>,
+    job: &GenJob,
+) -> Result<()> {
+    let prompt_len = job.prompt_ids.len();
+    anyhow::ensure!(prompt_len > 0, "empty prompt");
+    anyhow::ensure!(
+        prompt_len + 16 <= eng.max_ctx,
+        "prompt ({prompt_len} tok) exceeds context window ({})",
+        eng.max_ctx
+    );
+
+    // Exact KV prefix reuse: find longest common prefix with cached KV.
+    // For SWA-2048 ring buffer (cap=2592), rollback is exact if `rollback <= 512` (or full prefix hit).
+    let mut common = 0usize;
+    let max_cmp = cached_tokens.len().min(prompt_len);
+    while common < max_cmp && cached_tokens[common] == job.prompt_ids[common] {
+        common += 1;
+    }
+    // Always re-evaluate at least the final prompt token so we get fresh logits & anchor!
+    if common == prompt_len {
+        common = prompt_len.saturating_sub(1);
+    }
+    let rollback = cached_tokens.len().saturating_sub(common);
+    let can_reuse = common > 0 && rollback <= 512;
+    let prefix_used = if can_reuse { common } else { 0 };
+    if prefix_used == 0 {
+        eng.reset();
+        cached_tokens.clear();
+    } else {
+        eng.pos = prefix_used;
+        cached_tokens.truncate(prefix_used);
+    }
+
+    if let Ok(mut st) = stats.lock() {
+        st.state = "prefill";
+        st.prompt_tokens = prompt_len;
+        st.cached_prompt_tokens = prefix_used;
+        st.decoded_tokens = 0;
+        st.total_requests += 1;
+    }
+
+    let suffix = &job.prompt_ids[prefix_used..];
+    let t_pre0 = Instant::now();
+    let first = if eng.has_dflash2() {
+        eng.prefill_with_dflash(suffix)?
+    } else {
+        eng.forward(suffix)?
+    };
+    let prefill_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
+    cached_tokens.extend_from_slice(suffix);
+    if burst_edit {
+        suffix_drafter.on_prefill(cached_tokens.len());
+    }
+
+    let mut rng = XorShift64::new(job.params.seed);
+    let p0 = target_dist(
+        &first[first.len() - 1],
+        job.params.temperature,
+        job.params.top_k,
+        job.params.top_p,
+    );
+    let mut anchor = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
+        exp_race_draw(&p0, job.params.seed, eng.pos).0
+    } else {
+        sample_from_dist(&p0, rng.next_f32())
+    };
+    let mut parser = StreamSegmentParser::new(job.no_think);
+
+    let mut acc_content = String::new();
+    let mut completion_tokens = 0usize;
+    let mut n_steps = 0usize;
+    let mut finish_reason: &'static str = "length";
+
+    let mut check_stop_and_emit = |tid: u32| -> bool {
+        if tid == TOK_EOS || tid == TOK_EOT {
+            finish_reason = "stop";
+            return true;
+        }
+        let piece = tok.decode(&[tid], false).unwrap_or_default();
+        let d = parser.push(tid, &piece);
+        if !d.content.is_empty() {
+            acc_content.push_str(&d.content);
+        }
+        if !d.reasoning.is_empty() || !d.content.is_empty() {
+            if job
+                .tx
+                .send(StreamEvent::Delta {
+                    reasoning: d.reasoning,
+                    content: d.content,
+                })
+                .is_err()
+            {
+                finish_reason = "cancelled";
+                return true;
+            }
+        }
+        for s in &job.stop {
+            if !s.is_empty() && acc_content.ends_with(s) {
+                finish_reason = "stop";
+                return true;
+            }
+        }
+        false
+    };
+
+    if let Ok(mut st) = stats.lock() {
+        st.state = "decode";
+        st.prefill_tok_per_sec = (suffix.len() as f64) / (prefill_ms / 1e3).max(1e-6);
+    }
+
+    let t_dec0 = Instant::now();
+    let max_tok = job.max_tokens.min(eng.max_ctx.saturating_sub(prompt_len + 16));
+
+    if !eng.has_dflash2() {
+        while completion_tokens < max_tok {
+            if check_stop_and_emit(anchor) {
+                break;
+            }
+            completion_tokens += 1;
+            n_steps += 1;
+            let step = eng.forward(&[anchor])?;
+            cached_tokens.push(anchor);
+            let pd = target_dist(
+                &step[0],
+                job.params.temperature,
+                job.params.top_k,
+                job.params.top_p,
+            );
+            anchor = sample_from_dist(&pd, rng.next_f32());
+        }
+    } else {
+        let mut gov = SpecGovernor::default();
+        let mut stopped = check_stop_and_emit(anchor);
+        if !stopped {
+            completion_tokens += 1;
+        }
+        while !stopped && completion_tokens < max_tok && eng.pos + DFLASH_BLOCK_SIZE < eng.max_ctx {
+            // Wave-4 SuffixDrafterV5 (Raw SAM + JSON/Diff Shadow SAM + Cursor Lock-On):
+            // Works at BOTH T=0 AND T=1.0 when verified via exact ZE / MZE tree verification!
+            let mut used_suffix = false;
+            let mut draft_ids = [0u32; DFLASH_NUM_SLOTS];
+            let mut cand_ids = [[0u32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
+            let mut q_probs = [[0.0f32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
+
+            if burst_edit && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear) {
+                if let Some(m) = suffix_drafter.draft_high_conf(cached_tokens, anchor) {
+                    draft_ids = m;
+                    used_suffix = true;
+                }
+            }
+
+            if !used_suffix && !gov.should_draft() {
+                let block_start = eng.pos;
+                let step = eng.forward(&[anchor])?;
+                eng.commit_dflash_context(1, block_start)?;
+                cached_tokens.push(anchor);
+                let pd = target_dist(
+                    &step[0],
+                    job.params.temperature,
+                    job.params.top_k,
+                    job.params.top_p,
+                );
+                let next_tok = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
+                    exp_race_draw(&pd, job.params.seed, block_start).0
+                } else {
+                    sample_from_dist(&pd, rng.next_f32())
+                };
+                n_steps += 1;
+                if check_stop_and_emit(next_tok) {
+                    stopped = true;
+                } else {
+                    completion_tokens += 1;
+                    anchor = next_tok;
+                }
+                continue;
+            }
+
+            let mut dr_opt = None;
+            if !used_suffix {
+                let mut uniforms = [0.0f32; DFLASH_NUM_SLOTS];
+                for u in &mut uniforms {
+                    *u = rng.next_f32();
+                }
+                let dr = eng.draft_block(anchor, job.params.temperature, &uniforms)?;
+                draft_ids = dr.draft_ids;
+                cand_ids = dr.cand_ids;
+                q_probs = dr.q_probs;
+                dr_opt = Some(dr);
+            }
+
+            let block_start = eng.pos;
+            if spec_mode != SpecMode::Linear {
+                let tree = if used_suffix {
+                    linear_draft_tree16(anchor, &draft_ids)
+                } else {
+                    let dr = dr_opt.as_ref().unwrap();
+                    build_ze_tree16(
+                        anchor,
+                        dr,
+                        block_start,
+                        job.params.temperature,
+                        job.params.seed,
+                        0.25,
+                    )
+                };
+                let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
+                let (acc_path, acc_toks, bonus_tok) = verify_ze_tree16(
+                    &tree,
+                    &v_out,
+                    block_start,
+                    &job.params,
+                    spec_mode == SpecMode::TreeMze,
+                );
+                eng.commit_verified_tree_dflash(block_start, &acc_path)?;
+                if used_suffix {
+                    suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+                }
+                cached_tokens.push(anchor);
+                cached_tokens.extend_from_slice(&acc_toks);
+                gov.observe_draft(acc_toks.len() + 1);
+                n_steps += 1;
+
+                for &tok_id in &acc_toks {
+                    if completion_tokens >= max_tok || check_stop_and_emit(tok_id) {
+                        stopped = true;
+                        break;
+                    }
+                    completion_tokens += 1;
+                }
+                if !stopped && completion_tokens < max_tok {
+                    if check_stop_and_emit(bonus_tok) {
+                        stopped = true;
+                    } else {
+                        completion_tokens += 1;
+                        anchor = bonus_tok;
+                    }
+                }
+                continue;
+            }
+
+            let mut blk = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+            blk.push(anchor);
+            blk.extend_from_slice(&draft_ids);
+            let v_out = eng.forward(&blk)?;
+
+            let mut n_acc = 0usize;
+            let mut bonus_tok = 0u32;
+            let mut rejected = false;
+            for j in 0..DFLASH_NUM_SLOTS {
+                let p_dist = target_dist(
+                    &v_out[j],
+                    job.params.temperature,
+                    job.params.top_k,
+                    job.params.top_p,
+                );
+                let dt = draft_ids[j];
+                if job.params.temperature <= 1e-5 || used_suffix {
+                    if p_dist[0].0 == dt {
+                        n_acc += 1;
+                    } else {
+                        bonus_tok = p_dist[0].0;
+                        rejected = true;
+                        break;
+                    }
+                } else {
+                    let p_val = p_dist.iter().find(|&&(id, _)| id == dt).map(|x| x.1).unwrap_or(0.0);
+                    let mut q_val = 0.0f32;
+                    for c in 0..DFLASH_TOP_K {
+                        if cand_ids[j][c] == dt {
+                            q_val = q_probs[j][c];
+                            break;
+                        }
+                    }
+                    let accept_p = if q_val > 0.0 { (p_val / q_val).min(1.0) } else { 0.0 };
+                    if rng.next_f32() < accept_p {
+                        n_acc += 1;
+                    } else {
+                        bonus_tok = sample_residual(&p_dist, &cand_ids[j], &q_probs[j], rng.next_f32());
+                        rejected = true;
+                        break;
+                    }
+                }
+            }
+            if !rejected {
+                let p_last = target_dist(
+                    &v_out[DFLASH_NUM_SLOTS],
+                    job.params.temperature,
+                    job.params.top_k,
+                    job.params.top_p,
+                );
+                bonus_tok = sample_from_dist(&p_last, rng.next_f32());
+            }
+
+            eng.commit_verified_dflash(block_start, n_acc + 1)?;
+            cached_tokens.push(anchor);
+            cached_tokens.extend_from_slice(&draft_ids[..n_acc]);
+            gov.observe_draft(n_acc + 1);
+            n_steps += 1;
+
+            for j in 0..n_acc {
+                if completion_tokens >= max_tok || check_stop_and_emit(draft_ids[j]) {
+                    stopped = true;
+                    break;
+                }
+                completion_tokens += 1;
+            }
+            if !stopped && completion_tokens < max_tok {
+                if check_stop_and_emit(bonus_tok) {
+                    stopped = true;
+                } else {
+                    completion_tokens += 1;
+                    anchor = bonus_tok;
+                }
+            }
+        }
+    }
+
+    let decode_ms = t_dec0.elapsed().as_secs_f64() * 1e3;
+    let avg_tok_per_step = if n_steps > 0 {
+        completion_tokens as f64 / n_steps as f64
+    } else {
+        1.0
+    };
+    if let Ok(mut st) = stats.lock() {
+        st.decoded_tokens = completion_tokens;
+        st.decode_tok_per_sec = completion_tokens as f64 / (decode_ms / 1e3).max(1e-6);
+        st.avg_tok_per_step = avg_tok_per_step;
+        st.total_tokens_served += completion_tokens;
+    }
+
+    let _ = job.tx.send(StreamEvent::Done {
+        prompt_tokens: prompt_len,
+        cached_tokens: prefix_used,
+        completion_tokens,
+        prefill_ms,
+        decode_ms,
+        avg_tok_per_step,
+        finish_reason,
+    });
+    Ok(())
+}
+
+// ========================== HTTP Handlers ==========================
+
+fn extract_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                    out.push_str(t);
+                } else if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn parse_openai_messages(raw: &[Value]) -> Vec<ChatMessage> {
+    raw.iter()
+        .map(|m| ChatMessage {
+            role: m
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user")
+                .to_string(),
+            content: m.get("content").map(extract_text).unwrap_or_default(),
+            reasoning_content: m
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            name: m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        })
+        .collect()
+}
+
+fn parse_stop(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatReq {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<Value>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+}
+
+async fn health() -> Response {
+    axum::Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn list_models(State(st): State<Arc<AppState>>) -> Response {
+    axum::Json(json!({
+        "object": "list",
+        "data": [{
+            "id": st.cfg.model_name,
+            "model": st.cfg.model_name,
+            "object": "model",
+            "created": unix_ts(),
+            "owned_by": "mgx",
+            "context_window": st.cfg.ctx,
+            "status": { "value": "loaded" }
+        }]
+    }))
+    .into_response()
+}
+
+async fn props(State(st): State<Arc<AppState>>) -> Response {
+    let busy = st.stats.lock().map(|s| s.state != "idle").unwrap_or(false);
+    axum::Json(json!({
+        "default_generation_settings": {
+            "id": 0,
+            "id_task": -1,
+            "n_ctx": st.cfg.ctx,
+            "speculative": st.cfg.has_dflash2,
+            "is_processing": busy,
+            "params": {
+                "n_predict": -1,
+                "seed": -1,
+                "temperature": 1.0,
+                "top_k": 64,
+                "top_p": 0.95,
+                "min_p": 0.0,
+                "max_tokens": st.cfg.default_max_tokens,
+                "stream": true,
+                "stop": [],
+                "samplers": ["top_k", "top_p", "temperature"],
+                "reasoning_in_content": false,
+                "timings_per_token": false,
+                "lora": []
+            },
+            "prompt": ""
+        },
+        "total_slots": 1,
+        "model_path": st.cfg.model_name,
+        "model_alias": st.cfg.model_name,
+        "role": "model",
+        "modalities": { "vision": false, "audio": false, "video": false },
+        "chat_template": "",
+        "bos_token": "<|begin_of_text|>",
+        "eos_token": "<|eot|>",
+        "build_info": concat!("mgx ", env!("CARGO_PKG_VERSION")),
+        "ui_settings": {}
+    }))
+    .into_response()
+}
+
+async fn slots(State(st): State<Arc<AppState>>) -> Response {
+    let s = st.stats.lock().map(|g| g.clone()).unwrap_or_default();
+    axum::Json(json!([{
+        "id": 0,
+        "n_ctx": st.cfg.ctx,
+        "is_processing": s.state != "idle",
+        "speculative": st.cfg.has_dflash2,
+        "spec_mode": if st.cfg.has_dflash2 { "dflash2" } else { "none" },
+        "live": {
+            "state": s.state,
+            "prompt_tokens": s.prompt_tokens,
+            "cached_prompt_tokens": s.cached_prompt_tokens,
+            "decoded_tokens": s.decoded_tokens,
+            "prefill_tok_per_sec": s.prefill_tok_per_sec,
+            "decode_tok_per_sec": s.decode_tok_per_sec,
+            "avg_tok_per_step": s.avg_tok_per_step,
+            "total_tokens_served": s.total_tokens_served,
+            "total_requests": s.total_requests,
+        }
+    }]))
+    .into_response()
+}
+
+async fn no_tools() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(json!({"error": {"message": "server tools are not enabled", "type": "forbidden"}})),
+    )
+        .into_response()
+}
+
+async fn no_streams() -> Response {
+    axum::Json(json!([])).into_response()
+}
+
+async fn webui_asset(State(st): State<Arc<AppState>>, uri: Uri) -> Response {
+    let rel = uri.path().trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if let Some(root) = st.cfg.webui_dir.as_deref() {
+        let target = root.join(rel);
+        let target = if target.is_file() { target } else { root.join("index.html") };
+        if let Ok(bytes) = tokio::fs::read(&target).await {
+            return bytes.into_response();
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (file, name) = match EmbeddedAssets::get(rel) {
+        Some(f) => (f, rel),
+        None if !rel.contains('.') => match EmbeddedAssets::get("index.html") {
+            Some(f) => (f, "index.html"),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let mut res = file.data.into_owned().into_response();
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(file.metadata.mimetype()) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    let cache = if name.starts_with("_app/immutable/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    res
+}
+
+async fn chat_completions(
+    State(st): State<Arc<AppState>>,
+    axum::Json(req): axum::Json<ChatReq>,
+) -> Response {
+    let model = req.model.unwrap_or_else(|| st.cfg.model_name.clone());
+    let msgs = parse_openai_messages(&req.messages);
+
+    let kw_no_think = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+        .map(|b| !b);
+    let eff_str = req.reasoning_effort.as_deref();
+    let no_think = if matches!(eff_str, Some("none" | "off")) {
+        true
+    } else if let Some(b) = req.enable_thinking {
+        !b
+    } else if let Some(nt) = kw_no_think {
+        nt
+    } else {
+        st.cfg.default_no_think
+    };
+    let effort = eff_str
+        .and_then(ReasoningEffort::from_str_opt)
+        .unwrap_or(st.cfg.default_effort);
+
+    let rendered = render_chat_prompt(&msgs, effort, no_think);
+    let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
+        Ok(enc) => enc.get_ids().to_vec(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": {"message": format!("encode: {e}")}})),
+            )
+                .into_response();
+        }
+    };
+
+    let def = SampleParams::default();
+    let params = SampleParams {
+        temperature: req.temperature.unwrap_or(def.temperature),
+        top_p: req.top_p.unwrap_or(def.top_p),
+        top_k: req.top_k.unwrap_or(def.top_k),
+        seed: req.seed.unwrap_or_else(|| unix_ts() ^ 0x517c_c1b7),
+    };
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(st.cfg.default_max_tokens);
+    let stop = parse_stop(req.stop.as_ref());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    if st
+        .job_tx
+        .send(GenJob {
+            prompt_ids,
+            max_tokens,
+            no_think,
+            params,
+            stop,
+            tx: ev_tx,
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"error": {"message": "engine worker offline"}})),
+        )
+            .into_response();
+    }
+
+    let id = req_id("chatcmpl");
+    let created = unix_ts();
+
+    if req.stream {
+        let (byte_tx, byte_rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
+        tokio::spawn(async move {
+            let mut sent_role = false;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    StreamEvent::Delta { reasoning, content } => {
+                        let mut delta = serde_json::Map::new();
+                        if !sent_role {
+                            delta.insert("role".into(), json!("assistant"));
+                            sent_role = true;
+                        }
+                        if !reasoning.is_empty() {
+                            delta.insert("reasoning_content".into(), json!(reasoning));
+                        }
+                        if !content.is_empty() {
+                            delta.insert("content".into(), json!(content));
+                        }
+                        let chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": null
+                            }]
+                        });
+                        let s = format!("data: {}\n\n", chunk);
+                        if byte_tx.send(Ok(Bytes::from(s))).await.is_err() {
+                            return;
+                        }
+                    }
+                    StreamEvent::Done {
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        prefill_ms,
+                        decode_ms,
+                        avg_tok_per_step,
+                        finish_reason,
+                    } => {
+                        let prompt_new = prompt_tokens.saturating_sub(cached_tokens);
+                        let chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": finish_reason
+                            }],
+                            "usage": {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": prompt_tokens + completion_tokens,
+                                "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                            },
+                            "timings": {
+                                "cache_n": cached_tokens,
+                                "prompt_n": prompt_new,
+                                "prompt_ms": prefill_ms,
+                                "prompt_per_second": (prompt_new as f64) / (prefill_ms / 1e3).max(1e-6),
+                                "predicted_n": completion_tokens,
+                                "predicted_ms": decode_ms,
+                                "predicted_per_second": (completion_tokens as f64) / (decode_ms / 1e3).max(1e-6),
+                                "avg_tok_per_step": avg_tok_per_step,
+                            }
+                        });
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("data: {}\n\n", chunk)))).await;
+                        let _ = byte_tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                        return;
+                    }
+                    StreamEvent::Error(msg) => {
+                        let chunk = json!({"error": {"message": msg}});
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("data: {}\n\n", chunk)))).await;
+                        let _ = byte_tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                        return;
+                    }
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(byte_rx);
+        let mut res = Response::new(Body::from_stream(stream));
+        let h = res.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        res
+    } else {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                StreamEvent::Delta { reasoning: r, content: c } => {
+                    reasoning.push_str(&r);
+                    content.push_str(&c);
+                }
+                StreamEvent::Done {
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    prefill_ms,
+                    decode_ms,
+                    avg_tok_per_step,
+                    finish_reason,
+                } => {
+                    let prompt_new = prompt_tokens.saturating_sub(cached_tokens);
+                    let mut msg = serde_json::Map::new();
+                    msg.insert("role".into(), json!("assistant"));
+                    msg.insert("content".into(), json!(content));
+                    if !reasoning.is_empty() {
+                        msg.insert("reasoning_content".into(), json!(reasoning));
+                    }
+                    return axum::Json(json!({
+                        "id": id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish_reason
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                        },
+                        "timings": {
+                            "cache_n": cached_tokens,
+                            "prompt_n": prompt_new,
+                            "prompt_ms": prefill_ms,
+                            "prompt_per_second": (prompt_new as f64) / (prefill_ms / 1e3).max(1e-6),
+                            "predicted_n": completion_tokens,
+                            "predicted_ms": decode_ms,
+                            "predicted_per_second": (completion_tokens as f64) / (decode_ms / 1e3).max(1e-6),
+                            "avg_tok_per_step": avg_tok_per_step,
+                        }
+                    }))
+                    .into_response();
+                }
+                StreamEvent::Error(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(json!({"error": {"message": e}})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    system: Option<Value>,
+    messages: Vec<Value>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+}
+
+async fn anthropic_messages(
+    State(st): State<Arc<AppState>>,
+    axum::Json(req): axum::Json<AnthropicReq>,
+) -> Response {
+    let model = req.model.unwrap_or_else(|| st.cfg.model_name.clone());
+    let mut msgs = Vec::new();
+    if let Some(sys) = &req.system {
+        let s = extract_text(sys);
+        if !s.is_empty() {
+            msgs.push(ChatMessage {
+                role: "system".into(),
+                content: s,
+                reasoning_content: None,
+                name: None,
+            });
+        }
+    }
+    msgs.extend(parse_openai_messages(&req.messages));
+
+    let no_think = match req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) {
+        Some("disabled") => true,
+        Some("enabled") => false,
+        _ => st.cfg.default_no_think,
+    };
+    let rendered = render_chat_prompt(&msgs, st.cfg.default_effort, no_think);
+    let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
+        Ok(enc) => enc.get_ids().to_vec(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": format!("{e}")}})),
+            )
+                .into_response();
+        }
+    };
+
+    let def = SampleParams::default();
+    let params = SampleParams {
+        temperature: req.temperature.unwrap_or(def.temperature),
+        top_p: req.top_p.unwrap_or(def.top_p),
+        top_k: req.top_k.unwrap_or(def.top_k),
+        seed: unix_ts() ^ 0x2545_f491,
+    };
+    let max_tokens = req.max_tokens.unwrap_or(st.cfg.default_max_tokens);
+    let stop = req.stop_sequences.unwrap_or_default();
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    if st
+        .job_tx
+        .send(GenJob {
+            prompt_ids,
+            max_tokens,
+            no_think,
+            params,
+            stop,
+            tx: ev_tx,
+        })
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    let id = req_id("msg");
+    if req.stream {
+        let (byte_tx, byte_rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
+        tokio::spawn(async move {
+            let start = json!({
+                "type": "message_start",
+                "message": {
+                    "id": id, "type": "message", "role": "assistant",
+                    "model": model, "content": [], "stop_reason": null,
+                    "usage": {"input_tokens": 0, "output_tokens": 0}
+                }
+            });
+            let _ = byte_tx.send(Ok(Bytes::from(format!("event: message_start\ndata: {start}\n\n")))).await;
+            let mut block_idx: usize = 0;
+            let mut cur_kind: Option<&'static str> = None;
+
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    StreamEvent::Delta { reasoning, content } => {
+                        for (kind, text) in [("thinking", reasoning), ("text", content)] {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            if cur_kind != Some(kind) {
+                                if cur_kind.is_some() {
+                                    let stop_ev = json!({"type": "content_block_stop", "index": block_idx});
+                                    let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_stop\ndata: {stop_ev}\n\n")))).await;
+                                    block_idx += 1;
+                                }
+                                let cb = if kind == "thinking" {
+                                    json!({"type": "thinking", "thinking": ""})
+                                } else {
+                                    json!({"type": "text", "text": ""})
+                                };
+                                let st_ev = json!({"type": "content_block_start", "index": block_idx, "content_block": cb});
+                                let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_start\ndata: {st_ev}\n\n")))).await;
+                                cur_kind = Some(kind);
+                            }
+                            let delta = if kind == "thinking" {
+                                json!({"type": "thinking_delta", "thinking": text})
+                            } else {
+                                json!({"type": "text_delta", "text": text})
+                            };
+                            let d_ev = json!({"type": "content_block_delta", "index": block_idx, "delta": delta});
+                            if byte_tx.send(Ok(Bytes::from(format!("event: content_block_delta\ndata: {d_ev}\n\n")))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    StreamEvent::Done { prompt_tokens, completion_tokens, finish_reason, .. } => {
+                        if cur_kind.is_some() {
+                            let stop_ev = json!({"type": "content_block_stop", "index": block_idx});
+                            let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_stop\ndata: {stop_ev}\n\n")))).await;
+                        }
+                        let sr = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                        let md = json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": sr, "stop_sequence": null},
+                            "usage": {"input_tokens": prompt_tokens, "output_tokens": completion_tokens}
+                        });
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("event: message_delta\ndata: {md}\n\n")))).await;
+                        let _ = byte_tx.send(Ok(Bytes::from_static(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))).await;
+                        return;
+                    }
+                    StreamEvent::Error(e) => {
+                        let err = json!({"type": "error", "error": {"type": "api_error", "message": e}});
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("event: error\ndata: {err}\n\n")))).await;
+                        return;
+                    }
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(byte_rx);
+        let mut res = Response::new(Body::from_stream(stream));
+        let h = res.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        res
+    } else {
+        let mut thinking = String::new();
+        let mut text = String::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                StreamEvent::Delta { reasoning, content } => {
+                    thinking.push_str(&reasoning);
+                    text.push_str(&content);
+                }
+                StreamEvent::Done { prompt_tokens, completion_tokens, finish_reason, .. } => {
+                    let mut blocks = Vec::new();
+                    if !thinking.is_empty() {
+                        blocks.push(json!({"type": "thinking", "thinking": thinking}));
+                    }
+                    blocks.push(json!({"type": "text", "text": text}));
+                    let sr = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                    return axum::Json(json!({
+                        "id": id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "content": blocks,
+                        "stop_reason": sr,
+                        "usage": {
+                            "input_tokens": prompt_tokens,
+                            "output_tokens": completion_tokens
+                        }
+                    }))
+                    .into_response();
+                }
+                StreamEvent::Error(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(json!({"type": "error", "error": {"type": "api_error", "message": e}})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
+
+pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<()> {
+    let tok = Arc::new(tok);
+    let stats = Arc::new(Mutex::new(LiveStats {
+        state: "idle",
+        ..Default::default()
+    }));
+    let job_tx = spawn_engine_worker(eng, tok.clone(), cfg.burst_edit, cfg.spec_mode, stats.clone());
+    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    let st = Arc::new(AppState {
+        cfg,
+        tok,
+        job_tx,
+        stats,
+    });
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/props", get(props))
+        .route("/slots", get(slots))
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/tools", get(no_tools))
+        .route("/v1/streams", get(no_streams))
+        .fallback(get(webui_asset))
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!(
+        "[mgx] serving {} on http://{} (ctx={}, dflash2={}, burst_edit={}, WebUI embedded at /)",
+        st.cfg.model_name, addr, st.cfg.ctx, st.cfg.has_dflash2, st.cfg.burst_edit
+    );
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await?;
+    Ok(())
+}

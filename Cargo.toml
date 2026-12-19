@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mgx-core",
+    "crates/mgx-cuda",
+    "crates/mgx-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+debug = 1
+codegen-units = 4
+opt-level = 3
