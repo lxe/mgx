@@ -397,8 +397,27 @@ fn run(cli: Cli) -> Result<()> {
                 5000.0 / ms_per_m16,
                 7000.0 / ms_per_m16
             );
+
+            let block32 = [tok; 32];
+            for _ in 0..2 {
+                let _ = eng.forward_linear32(&block32)?;
+            }
+            let t3 = Instant::now();
+            for _ in 0..n_steps {
+                let _ = eng.forward_linear32(&block32)?;
+            }
+            let dt_m32 = t3.elapsed().as_secs_f64();
+            let ms_per_m32 = dt_m32 * 1e3 / n_steps as f64;
+            println!(
+                "Verify M=32 ({} steps, graphs={}): {:.2} ms/step (-> {:.0} tok/s @ 20 acc, {:.0} tok/s @ 30 acc)",
+                n_steps,
+                !no_graphs,
+                ms_per_m32,
+                20000.0 / ms_per_m32,
+                30000.0 / ms_per_m32
+            );
             if profile {
-                for &pm in &[1usize, 16, 512] {
+                for &pm in &[1usize, 16, 32, 512] {
                     let rows = eng.profile_breakdown(pm)?;
                     println!("--- Profile M={pm} (pos={}) ---", eng.pos);
                     for (k, v) in rows {

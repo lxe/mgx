@@ -328,6 +328,55 @@ pub fn verify_ze_tree16(
     (rev_path, acc_toks, bonus)
 }
 
+/// Wave-5D: Verify an arbitrary-length linear draft (`draft_ids`, e.g. 31 tokens from `SuffixDrafterV5::draft_wide`)
+/// against Target top-64 logits `v_out[draft_ids.len() + 1]` under:
+/// - `monotone = false`: **100% distributionally exact Zero Entropy Speculation (ZE)** at any `T >= 0`!
+/// - `monotone = true`: **Certifiable Monotone ZE (MZE)** (`p(draft[j]) >= p(z_j)`)!
+/// Returns `(accepted_draft_tokens, bonus_token)`.
+pub fn verify_linear_ze(
+    draft_ids: &[u32],
+    v_out: &[Vec<(u32, f32)>],
+    abs_pos: usize,
+    params: &SampleParams,
+    monotone: bool,
+) -> (Vec<u32>, u32) {
+    let n = draft_ids.len();
+    debug_assert_eq!(v_out.len(), n + 1);
+    let greedy = params.temperature <= 1e-5;
+    let mut acc_toks = Vec::with_capacity(n);
+
+    for j in 0..n {
+        let pd = target_dist(&v_out[j], params.temperature, params.top_k, params.top_p);
+        let (zj, pzj) = if greedy {
+            pd[0]
+        } else {
+            exp_race_draw(&pd, params.seed, abs_pos + j)
+        };
+        let dt = draft_ids[j];
+        let ok = if dt == zj {
+            true
+        } else if monotone && !greedy {
+            let p_dt = pd.iter().find(|&&(id, _)| id == dt).map(|x| x.1).unwrap_or(0.0);
+            p_dt >= pzj - 1e-7
+        } else {
+            false
+        };
+        if ok {
+            acc_toks.push(dt);
+        } else {
+            return (acc_toks, zj);
+        }
+    }
+
+    let pd_last = target_dist(&v_out[n], params.temperature, params.top_k, params.top_p);
+    let bonus = if greedy {
+        pd_last[0].0
+    } else {
+        exp_race_draw(&pd_last, params.seed, abs_pos + n).0
+    };
+    (acc_toks, bonus)
+}
+
 /// Adaptive Speculation Governor (Strata `ink_gov.h` / Basalt `draft_policy.cpp`):
 /// Smooths empirical tokens/step and pauses DFlash-2 with exponential backoff (32 -> 64 -> 128)
 /// if a pathological high-entropy stream drops below the break-even threshold (~1.85 tok/step

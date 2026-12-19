@@ -345,6 +345,64 @@ impl SuffixDrafterV5 {
         }
         None
     }
+
+    /// Wave-5D: Confidence-gated wide 31-token continuation for `M=32` CUDA-graphed burst-edit verify!
+    /// Only triggers when locked onto a verified copy burst (cursor confirmed from >= 4 accepted tokens)
+    /// OR a strong >= 10-token raw/shadow SAM match with >= 31 continuation tokens!
+    pub fn draft_wide(&mut self, history: &[u32], anchor: u32) -> Option<[u32; 31]> {
+        if history.len() < 24 {
+            return None;
+        }
+        self.ensure_sams(history);
+
+        // 1. O(1) locked cursor continuation (already verified >= 4 tokens -> very high acceptance!)
+        if let Some(cur) = self.cursor {
+            let sam = match cur.source {
+                CursorSource::RawSam => &self.raw_sam,
+                CursorSource::ShadowSam => &self.shadow_sam,
+            };
+            let out = sam.emit_from(cur.cont_pos, 31);
+            if out.len() == 31 {
+                let mut arr = [0u32; 31];
+                arr.copy_from_slice(&out);
+                return Some(arr);
+            }
+        }
+
+        // 2. Strong >= 10-token raw prompt SAM match with >= 31 continuation tokens
+        if let Some((mlen, cont_pos)) = self.raw_sam.query_longest(history, anchor, 10) {
+            if mlen >= 10 {
+                let out = self.raw_sam.emit_from(cont_pos, 31);
+                if out.len() == 31 {
+                    self.cursor = Some(DraftCursor {
+                        source: CursorSource::RawSam,
+                        cont_pos,
+                    });
+                    let mut arr = [0u32; 31];
+                    arr.copy_from_slice(&out);
+                    return Some(arr);
+                }
+            }
+        }
+
+        // 3. Strong >= 10-token Shadow SAM match (JSON-escaped / unified diff) with >= 31 continuation tokens
+        if let Some((mlen, cont_pos)) = self.shadow_sam.query_longest(history, anchor, 10) {
+            if mlen >= 10 {
+                let out = self.shadow_sam.emit_from(cont_pos, 31);
+                if out.len() == 31 {
+                    self.cursor = Some(DraftCursor {
+                        source: CursorSource::ShadowSam,
+                        cont_pos,
+                    });
+                    let mut arr = [0u32; 31];
+                    arr.copy_from_slice(&out);
+                    return Some(arr);
+                }
+            }
+        }
+
+        None
+    }
 }
 
 /// Wrap any 15-token deterministic continuation (e.g. from `SuffixDrafterV5`) as a linear

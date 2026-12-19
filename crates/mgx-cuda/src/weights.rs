@@ -23,8 +23,9 @@ use crate::gpu::{Arg, Buf, Gpu};
 pub const Q2_SCREEN_CTAS: usize = 328;
 
 pub struct Fq4Matrix {
-    pub qw: Buf,     // [n, k/8] u32
-    pub sc_off: Buf, // [n, k/256] half2 (u32)
+    pub qw: Buf,        // [n, k/8] u32
+    pub sc_off: Buf,    // [n, k/256] half2 (u32) — row-major for M<=4 GEMV
+    pub sc_off_gm: Buf, // [k/256, n] half2 (u32) — group-major 16B-coalesced for MMA GEMM cp.async!
     pub n: usize,
     pub k: usize,
 }
@@ -80,10 +81,22 @@ pub struct LayerWeights {
     pub mlp_dn: Fq4Matrix,   // [H, I_local]
 }
 
+pub struct PeerLayerWeights {
+    pub qkvg: Fq4Matrix,
+    pub o_proj: Fq4Matrix,
+    pub mlp_gu: Fq4Matrix,
+    pub mlp_dn: Fq4Matrix,
+}
+
 pub struct RankWeights {
     pub rank: usize,
     pub tp_size: usize,
     pub layers: Vec<LayerWeights>,
+    /// Wave-5B Hybrid PP=2 Prefill complement-half weights:
+    /// rank 0 holds rank-1 slices for layers `0..pp_split`;
+    /// rank 1 holds rank-0 slices for layers `pp_split..n_layers` (+3.28 GB/GPU!).
+    pub pp_split: usize,
+    pub pp_peer: Vec<PeerLayerWeights>,
     pub final_norm: Buf, // [H] f32 (plain scale)
     pub lm_head: Fq4Matrix,
     pub q2_head: Option<Q2LmHead>,
@@ -166,11 +179,20 @@ pub(crate) fn repack_fq4_slice(
 }
 
 pub(crate) fn upload_fq4(gpu: &Gpu, qw: &[u32], so: &[u32], n: usize, k: usize) -> Result<Fq4Matrix> {
+    let n_groups = k / 256;
+    let mut so_gm = vec![0u32; n_groups * n];
+    so_gm.par_chunks_mut(n).enumerate().for_each(|(g, dst)| {
+        for r in 0..n {
+            dst[r] = so[r * n_groups + g];
+        }
+    });
     let b_qw = gpu.upload(qw)?;
     let b_so = gpu.upload(so)?;
+    let b_so_gm = gpu.upload(&so_gm)?;
     Ok(Fq4Matrix {
         qw: b_qw,
         sc_off: b_so,
+        sc_off_gm: b_so_gm,
         n,
         k,
     })
@@ -245,10 +267,10 @@ impl RankWeights {
             let mlp_dn = upload_fq4(gpu, &qw_dn, &so_dn, h, i_loc)?;
 
             vram_bytes += input_norm.bytes + post_attn_norm.bytes + pre_ffn_norm.bytes + post_ffn_norm.bytes
-                + qkvg.qw.bytes + qkvg.sc_off.bytes
-                + o_proj.qw.bytes + o_proj.sc_off.bytes
-                + mlp_gu.qw.bytes + mlp_gu.sc_off.bytes
-                + mlp_dn.qw.bytes + mlp_dn.sc_off.bytes;
+                + qkvg.qw.bytes + qkvg.sc_off.bytes + qkvg.sc_off_gm.bytes
+                + o_proj.qw.bytes + o_proj.sc_off.bytes + o_proj.sc_off_gm.bytes
+                + mlp_gu.qw.bytes + mlp_gu.sc_off.bytes + mlp_gu.sc_off_gm.bytes
+                + mlp_dn.qw.bytes + mlp_dn.sc_off.bytes + mlp_dn.sc_off_gm.bytes;
 
             layers.push(LayerWeights {
                 input_norm,
@@ -260,6 +282,60 @@ impl RankWeights {
                 mlp_gu,
                 mlp_dn,
             });
+        }
+
+        let pp_split = cfg.num_hidden_layers / 2;
+        let enable_pp2 = tp_size == 2
+            && std::env::var("MGX_PP2_PREFILL").ok().as_deref() != Some("0");
+        let mut pp_peer = Vec::new();
+        if enable_pp2 {
+            let peer_rank = 1 - rank;
+            let (l_start, l_end) = if rank == 0 {
+                (0, pp_split)
+            } else {
+                (pp_split, cfg.num_hidden_layers)
+            };
+            pp_peer.reserve(l_end - l_start);
+            for l in l_start..l_end {
+                let lp = format!("layers.{l}");
+                let (qw_q, so_q) = repack_fq4_slice(mgx, &format!("{lp}.self_attn.q_proj.weight"), peer_rank * q_loc, q_loc, 0, h)?;
+                let (qw_k, so_k) = repack_fq4_slice(mgx, &format!("{lp}.self_attn.k_proj.weight"), peer_rank * kv_loc, kv_loc, 0, h)?;
+                let (qw_v, so_v) = repack_fq4_slice(mgx, &format!("{lp}.self_attn.v_proj.weight"), peer_rank * kv_loc, kv_loc, 0, h)?;
+                let (qw_g, so_g) = repack_fq4_slice(mgx, &format!("{lp}.self_attn.gate_proj.weight"), peer_rank * q_loc, q_loc, 0, h)?;
+                let mut qw_qkvg = Vec::with_capacity(qw_q.len() + qw_k.len() + qw_v.len() + qw_g.len());
+                qw_qkvg.extend_from_slice(&qw_q);
+                qw_qkvg.extend_from_slice(&qw_k);
+                qw_qkvg.extend_from_slice(&qw_v);
+                qw_qkvg.extend_from_slice(&qw_g);
+                let mut so_qkvg = Vec::with_capacity(so_q.len() + so_k.len() + so_v.len() + so_g.len());
+                so_qkvg.extend_from_slice(&so_q);
+                so_qkvg.extend_from_slice(&so_k);
+                so_qkvg.extend_from_slice(&so_v);
+                so_qkvg.extend_from_slice(&so_g);
+                let qkvg = upload_fq4(gpu, &qw_qkvg, &so_qkvg, 2 * q_loc + 2 * kv_loc, h)?;
+
+                let (qw_o, so_o) = repack_fq4_slice(mgx, &format!("{lp}.self_attn.o_proj.weight"), 0, h, peer_rank * q_loc, q_loc)?;
+                let o_proj = upload_fq4(gpu, &qw_o, &so_o, h, q_loc)?;
+
+                let (qw_mg, so_mg) = repack_fq4_slice(mgx, &format!("{lp}.mlp.gate_proj.weight"), peer_rank * i_loc, i_loc, 0, h)?;
+                let (qw_mu, so_mu) = repack_fq4_slice(mgx, &format!("{lp}.mlp.up_proj.weight"), peer_rank * i_loc, i_loc, 0, h)?;
+                let mut qw_gu = Vec::with_capacity(qw_mg.len() + qw_mu.len());
+                qw_gu.extend_from_slice(&qw_mg);
+                qw_gu.extend_from_slice(&qw_mu);
+                let mut so_gu = Vec::with_capacity(so_mg.len() + so_mu.len());
+                so_gu.extend_from_slice(&so_mg);
+                so_gu.extend_from_slice(&so_mu);
+                let mlp_gu = upload_fq4(gpu, &qw_gu, &so_gu, 2 * i_loc, h)?;
+
+                let (qw_dn, so_dn) = repack_fq4_slice(mgx, &format!("{lp}.mlp.down_proj.weight"), 0, h, peer_rank * i_loc, i_loc)?;
+                let mlp_dn = upload_fq4(gpu, &qw_dn, &so_dn, h, i_loc)?;
+
+                vram_bytes += qkvg.qw.bytes + qkvg.sc_off.bytes + qkvg.sc_off_gm.bytes
+                    + o_proj.qw.bytes + o_proj.sc_off.bytes + o_proj.sc_off_gm.bytes
+                    + mlp_gu.qw.bytes + mlp_gu.sc_off.bytes + mlp_gu.sc_off_gm.bytes
+                    + mlp_dn.qw.bytes + mlp_dn.sc_off.bytes + mlp_dn.sc_off_gm.bytes;
+                pp_peer.push(PeerLayerWeights { qkvg, o_proj, mlp_gu, mlp_dn });
+            }
         }
 
         let final_norm = load_f32_buf(gpu, mgx, "norm.weight")?;
@@ -276,12 +352,15 @@ impl RankWeights {
         vram_bytes += final_norm.bytes
             + lm_head.qw.bytes
             + lm_head.sc_off.bytes
+            + lm_head.sc_off_gm.bytes
             + q2_head.as_ref().map(|q| q.data.bytes + q.scale.bytes).unwrap_or(0);
 
         Ok(Self {
             rank,
             tp_size,
             layers,
+            pp_split,
+            pp_peer,
             final_norm,
             lm_head,
             q2_head,

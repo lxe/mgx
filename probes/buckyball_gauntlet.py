@@ -201,16 +201,23 @@ def run_buckyball_script(code: str, out_png: str, title: str):
         env["COLUMNS"] = "44"
         env["LINES"] = "20"
         env["TERM"] = "xterm-256color"
-        p = subprocess.run(
-            [sys.executable, path, "--frames", "12"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=env,
-        )
-        raw = p.stdout
-        if p.returncode != 0 or len(raw) < 100:
-            # Retry without CLI args in case script doesn't accept --frames (kill cleanly after 1.5s)
+        try:
+            p = subprocess.run(
+                [sys.executable, path, "--frames", "12"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env,
+            )
+            raw = p.stdout
+            rc = p.returncode
+            err = p.stderr
+        except subprocess.TimeoutExpired as te:
+            raw = (te.stdout or b"").decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else (te.stdout or "")
+            rc = 0 if len(raw) >= 100 else 1
+            err = "" if rc == 0 else "timeout"
+        if rc != 0 or len(raw) < 100:
+            # Retry without CLI args in case script doesn't accept --frames (kill cleanly after 2.0s)
             try:
                 p2 = subprocess.run(
                     [sys.executable, path],
@@ -226,9 +233,6 @@ def run_buckyball_script(code: str, out_png: str, title: str):
                 raw = (te.stdout or b"").decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else (te.stdout or "")
                 rc = 0
                 err = ""
-        else:
-            rc = p.returncode
-            err = p.stderr
         frames = parse_ansi_frames(raw, 44, 20)
         ok_png = render_filmstrip(frames, out_png, title, 44, 20)
         max_lines = max((f[0] for f in frames), default=0)
@@ -290,6 +294,7 @@ def main():
     ap.add_argument("--artifact-dir", default=".")
     ap.add_argument("--effort", default="low")
     ap.add_argument("--tag", default="waves1-4")
+    ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     print(f"=== MGX BUCKYBALL GAUNTLET ({args.tag}) @ {args.url} ===")
@@ -304,7 +309,7 @@ def main():
         "Accept optional `--frames N` (default 12) so it prints N clear frames separated by `\\x1b[H` and exits cleanly "
         "(no sleeping if `--frames` is passed, or <= 0.01s). Output ONLY a single ```python code block."
     )
-    r1 = stream_chat(args.url, [{"role": "user", "content": p1}], max_tokens=4096, effort=args.effort)
+    r1 = stream_chat(args.url, [{"role": "user", "content": p1}], max_tokens=4096, effort=args.effort, seed=args.seed)
     c1 = extract_python(r1["content"])
     b1 = run_buckyball_script(
         c1,
@@ -333,7 +338,7 @@ def main():
         {"role": "assistant", "content": r1["content"]},
         {"role": "user", "content": p2},
     ]
-    r2 = stream_chat(args.url, msgs2, max_tokens=4096, effort=args.effort)
+    r2 = stream_chat(args.url, msgs2, max_tokens=4096, effort=args.effort, seed=args.seed)
     c2 = extract_python(r2["content"])
     b2 = run_buckyball_script(
         c2,

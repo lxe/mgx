@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::sampling::{
     build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
-    verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
+    verify_linear_ze, verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -286,6 +286,51 @@ fn run_single_job(
             completion_tokens += 1;
         }
         while !stopped && completion_tokens < max_tok && eng.pos + DFLASH_BLOCK_SIZE < eng.max_ctx {
+            // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
+            // Uses BM=32 BN=64 single-weight-read Tensor Core GEMMs + exact ZE / MZE verification!
+            if burst_edit
+                && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+                && eng.pos + 32 < eng.max_ctx
+            {
+                if let Some(draft31) = suffix_drafter.draft_wide(cached_tokens, anchor) {
+                    let block_start = eng.pos;
+                    let mut blk32 = [0u32; 32];
+                    blk32[0] = anchor;
+                    blk32[1..].copy_from_slice(&draft31);
+                    let v_out = eng.forward_linear32(&blk32)?;
+                    let (acc_toks, bonus_tok) = verify_linear_ze(
+                        &draft31,
+                        &v_out,
+                        block_start,
+                        &job.params,
+                        spec_mode == SpecMode::TreeMze,
+                    );
+                    eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
+                    suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+                    cached_tokens.push(anchor);
+                    cached_tokens.extend_from_slice(&acc_toks);
+                    gov.observe_draft(acc_toks.len() + 1);
+                    n_steps += 1;
+
+                    for &tok_id in &acc_toks {
+                        if completion_tokens >= max_tok || check_stop_and_emit(tok_id) {
+                            stopped = true;
+                            break;
+                        }
+                        completion_tokens += 1;
+                    }
+                    if !stopped && completion_tokens < max_tok {
+                        if check_stop_and_emit(bonus_tok) {
+                            stopped = true;
+                        } else {
+                            completion_tokens += 1;
+                            anchor = bonus_tok;
+                        }
+                    }
+                    continue;
+                }
+            }
+
             // Wave-4 SuffixDrafterV5 (Raw SAM + JSON/Diff Shadow SAM + Cursor Lock-On):
             // Works at BOTH T=0 AND T=1.0 when verified via exact ZE / MZE tree verification!
             let mut used_suffix = false;

@@ -442,6 +442,19 @@ impl Gpu {
         }
     }
 
+    pub fn dtoh_ptr(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind();
+        unsafe {
+            check(
+                cu::cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, self.stream),
+                "cuMemcpyDtoHAsync_v2",
+            )
+        }
+    }
+
     pub fn dtoh_ptr_d2h(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());

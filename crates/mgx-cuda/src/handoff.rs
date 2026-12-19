@@ -43,7 +43,9 @@ pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 102400;
 pub const OFF_DF_XGS_G0_TO_G1: usize = OFF_DF_XSC_G0_TO_G1 + 256;
 pub const PAYLOAD_TOTAL_BYTES: usize = OFF_DF_XGS_G0_TO_G1 + 2048 + 4096;
 
-// Dedicated sync slots for 2-GPU split DFlash-2 lm_head & Target lm_head
+// Dedicated sync slots for PP=2 micro-batched prefill, 2-GPU split DFlash-2 lm_head & Target lm_head
+pub const SYNC_SLOT_PP_MB0: usize = 400; // 400..431 (up to 32 concurrent micro-batches!)
+pub const SYNC_SLOT_PP_FINAL_XQ: usize = 432;
 pub const SYNC_SLOT_LM_HEAD: usize = 500;
 pub const SYNC_SLOT_DF_XQ: usize = 502;
 pub const SYNC_SLOT_DF_TOPK: usize = 503;

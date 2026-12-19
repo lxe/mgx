@@ -82,9 +82,13 @@ extern "C" __global__ void gemv_fq4_i8(
 // 2-stage cp.async pipeline + ZERO bank conflicts (+4 padding)!
 // 4 warps/CTA; each warp computes 1 n8 tile (16 M x 8 N).
 // Grid: (ceil(N / 32), ceil(M / 16)), Block: 128
+// Wave-5A Verify SM86 INT8 Tensor Core GEMM (BM=16, BN=32, BK=256)
+// 3-stage cp.async pipeline + 1 single __syncthreads()/group + coalesced [n_groups, N] sc_off_gm via cp.async!
+// 13.0 KB A + 13.8 KB W + 0.4 KB so = 27.3 KB smem -> 3 CTAs/SM (12 warps/SM), 2 full groups in flight!
+// Grid: (ceil(N / 32), ceil(M / 16)), Block: 128
 extern "C" __global__ void gemm_fq4_i8_mma(
     const uint32_t* __restrict__ qw,
-    const half2* __restrict__ sc_off,
+    const half2* __restrict__ sc_off_gm,
     const int8_t* __restrict__ xq,
     const float* __restrict__ x_scale,
     const float* __restrict__ x_gsum,
@@ -102,11 +106,9 @@ extern "C" __global__ void gemm_fq4_i8_mma(
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
-    // 2 stages: 8.7 KB A + 9.2 KB W = 18 KB smem -> 4-5 CTAs/SM!
-    __shared__ __align__(16) int32_t s_A[2][16][68];
-    __shared__ __align__(16) uint32_t s_W[2][32][36];
-    __shared__ float s_gsum[2][16];
-    __shared__ half2 s_so[2][32];
+    __shared__ __align__(16) int32_t s_A[3][16][68];
+    __shared__ __align__(16) uint32_t s_W[3][32][36];
+    __shared__ __align__(16) half2 s_so[3][32];
 
     int wn = wid * 8;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -117,7 +119,6 @@ extern "C" __global__ void gemm_fq4_i8_mma(
     int w_lane_r = threadIdx.x >> 3;  // 0..15
 
     auto issue_stage = [&](int stage, int g) {
-        // Load A[16, 256B] = 256 uint4 (2 per thread), .ca caches in L1+L2!
         #pragma unroll
         for (int u = 0; u < 2; u++) {
             int idx = threadIdx.x + u * 128;
@@ -127,7 +128,6 @@ extern "C" __global__ void gemm_fq4_i8_mma(
             const void* src = (gm < M) ? (const void*)(xq + (size_t)gm * K + (g << 8) + (cu << 4)) : (const void*)xq;
             cp_async_16_ca(&s_A[stage][rm][cu * 4], src, gm < M);
         }
-        // Load W[32, 128B] = 256 uint4 (2 waves of 16 rows)
         #pragma unroll
         for (int wave = 0; wave < 2; wave++) {
             int rn = wave * 16 + w_lane_r;
@@ -135,30 +135,32 @@ extern "C" __global__ void gemm_fq4_i8_mma(
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
             cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
         }
+        if (threadIdx.x < 8) {
+            int gn4 = n_cta + (threadIdx.x << 2);
+            const void* src = (gn4 + 3 < N) ? (const void*)(sc_off_gm + (size_t)g * N + gn4) : (const void*)sc_off_gm;
+            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
+        }
         cp_async_commit();
-        if (threadIdx.x < 16) {
-            int gm = m_base + threadIdx.x;
-            s_gsum[stage][threadIdx.x] = (gm < M) ? x_gsum[(size_t)gm * n_groups + g] : 0.0f;
-        }
-        if (threadIdx.x < 32) {
-            int gn = n_cta + threadIdx.x;
-            s_so[stage][threadIdx.x] = (gn < N) ? sc_off[(size_t)gn * n_groups + g] : __halves2half2(__float2half(0.0f), __float2half(0.0f));
-        }
     };
 
-    // Prologue: prefetch group 0
     issue_stage(0, 0);
+    if (n_groups > 1) issue_stage(1, 1);
+
+    int gm0 = m_base + gid;
+    int gm8 = gm0 + 8;
 
     for (int g = 0; g < n_groups; g++) {
-        int cur = g & 1;
-        int nxt = cur ^ 1;
+        int cur = g % 3;
         if (g + 1 < n_groups) {
-            issue_stage(nxt, g + 1);
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
         }
         __syncthreads();
+
+        if (g + 2 < n_groups) {
+            issue_stage((g + 2) % 3, g + 2);
+        }
 
         int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
         #pragma unroll
@@ -183,19 +185,16 @@ extern "C" __global__ void gemm_fq4_i8_mma(
             );
         }
 
-        float gs0 = s_gsum[cur][gid];
-        float gs8 = s_gsum[cur][gid + 8];
+        float gs0 = (gm0 < M) ? __ldg(&x_gsum[(size_t)gm0 * n_groups + g]) : 0.0f;
+        float gs8 = (gm8 < M) ? __ldg(&x_gsum[(size_t)gm8 * n_groups + g]) : 0.0f;
         float2 f0 = __half22float2(s_so[cur][wn + 2 * tid]);
         float2 f1 = __half22float2(s_so[cur][wn + 2 * tid + 1]);
         a0 = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs0, (float)c0), a0);
         a1 = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs0, (float)c1), a1);
         a2 = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs8, (float)c2), a2);
         a3 = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs8, (float)c3), a3);
-        __syncthreads();
     }
 
-    int gm0 = m_base + gid;
-    int gm8 = gm0 + 8;
     int gn0 = n_cta + wn + 2 * tid;
     int gn1 = gn0 + 1;
     if (gm0 < M) {
@@ -210,13 +209,140 @@ extern "C" __global__ void gemm_fq4_i8_mma(
     }
 }
 
-// Wave-2B Verify SM86 INT8 Tensor Core GEMM (BM=16, BN=64, BK=256) for wide N >= 8192 (mlp_gu!)
-// 2-stage cp.async pipeline + ZERO bank conflicts (+4 padding), 2 n8 tiles/warp -> 2x A reuse!
-// 8.7 KB A + 18.4 KB W = 27.1 KB smem -> 3 CTAs/SM!
+// Wave-5A High-Parallelism Verify SM86 INT8 Tensor Core GEMM (BM=16, BN=16, BK=256)
+// 2 warps (64 threads), 3-stage cp.async, 1 __syncthreads()/group, coalesced sc_off_gm via cp.async!
+// 13.0 KB A + 6.9 KB W + 0.2 KB so = 20.1 KB smem -> 4-5 CTAs/SM; doubles CTAs on qkvg/o_proj/mlp_dn!
+// Grid: (ceil(N / 16), ceil(M / 16)), Block: 64
+extern "C" __global__ void gemm_fq4_i8_mma_bn16(
+    const uint32_t* __restrict__ qw,
+    const half2* __restrict__ sc_off_gm,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_gsum,
+    uint16_t* __restrict__ y,
+    int M,
+    int N,
+    int K
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid = lane & 3;
+    int m_base = blockIdx.y * 16;
+    int n_cta = blockIdx.x * 16;
+    int n_groups = K >> 8;
+    size_t row_words = (size_t)(K >> 3);
+
+    __shared__ __align__(16) int32_t s_A[3][16][68];
+    __shared__ __align__(16) uint32_t s_W[3][16][36];
+    __shared__ __align__(16) half2 s_so[3][16];
+
+    int wn = wid * 8;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    int shift = (tid & 1) << 2;
+    int w_sub = tid >> 1;
+    int w_lane_c = threadIdx.x & 7;   // 0..7 (uint4 col)
+    int w_lane_r = threadIdx.x >> 3;  // 0..7 (2 waves of 8 rows = 16 rows)
+
+    auto issue_stage = [&](int stage, int g) {
+        #pragma unroll
+        for (int u = 0; u < 4; u++) {
+            int idx = threadIdx.x + u * 64;
+            int rm = idx >> 4;
+            int cu = idx & 15;
+            int gm = m_base + rm;
+            const void* src = (gm < M) ? (const void*)(xq + (size_t)gm * K + (g << 8) + (cu << 4)) : (const void*)xq;
+            cp_async_16_ca(&s_A[stage][rm][cu * 4], src, gm < M);
+        }
+        #pragma unroll
+        for (int wave = 0; wave < 2; wave++) {
+            int rn = wave * 8 + w_lane_r;
+            int gn = n_cta + rn;
+            const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
+            cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
+        }
+        if (threadIdx.x < 4) {
+            int gn4 = n_cta + (threadIdx.x << 2);
+            const void* src = (gn4 + 3 < N) ? (const void*)(sc_off_gm + (size_t)g * N + gn4) : (const void*)sc_off_gm;
+            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
+        }
+        cp_async_commit();
+    };
+
+    issue_stage(0, 0);
+    if (n_groups > 1) issue_stage(1, 1);
+
+    int gm0 = m_base + gid;
+    int gm8 = gm0 + 8;
+
+    for (int g = 0; g < n_groups; g++) {
+        int cur = g % 3;
+        if (g + 1 < n_groups) {
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (g + 2 < n_groups) {
+            issue_stage((g + 2) % 3, g + 2);
+        }
+
+        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            int k_i32 = ks * 8 + tid;
+            int ma0 = s_A[cur][gid][k_i32];
+            int ma1 = s_A[cur][gid + 8][k_i32];
+            int ma2 = s_A[cur][gid][k_i32 + 4];
+            int ma3 = s_A[cur][gid + 8][k_i32 + 4];
+
+            int kw = ks * 4;
+            uint32_t w0 = s_W[cur][wn + gid][kw + w_sub];
+            uint32_t w1 = s_W[cur][wn + gid][kw + 2 + w_sub];
+            int mb0 = (int)((w0 >> shift) & 0x0F0F0F0Fu);
+            int mb1 = (int)((w1 >> shift) & 0x0F0F0F0Fu);
+
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                : "r"(ma0), "r"(ma1), "r"(ma2), "r"(ma3), "r"(mb0), "r"(mb1)
+            );
+        }
+
+        float gs0 = (gm0 < M) ? __ldg(&x_gsum[(size_t)gm0 * n_groups + g]) : 0.0f;
+        float gs8 = (gm8 < M) ? __ldg(&x_gsum[(size_t)gm8 * n_groups + g]) : 0.0f;
+        float2 f0 = __half22float2(s_so[cur][wn + 2 * tid]);
+        float2 f1 = __half22float2(s_so[cur][wn + 2 * tid + 1]);
+        a0 = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs0, (float)c0), a0);
+        a1 = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs0, (float)c1), a1);
+        a2 = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs8, (float)c2), a2);
+        a3 = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs8, (float)c3), a3);
+    }
+
+    int gn0 = n_cta + wn + 2 * tid;
+    int gn1 = gn0 + 1;
+    if (gm0 < M) {
+        float xs = x_scale[gm0];
+        if (gn0 < N) y[(size_t)gm0 * N + gn0] = f32_to_bf16(a0 * xs);
+        if (gn1 < N) y[(size_t)gm0 * N + gn1] = f32_to_bf16(a1 * xs);
+    }
+    if (gm8 < M) {
+        float xs = x_scale[gm8];
+        if (gn0 < N) y[(size_t)gm8 * N + gn0] = f32_to_bf16(a2 * xs);
+        if (gn1 < N) y[(size_t)gm8 * N + gn1] = f32_to_bf16(a3 * xs);
+    }
+}
+
+// Wave-5A Verify SM86 INT8 Tensor Core GEMM (BM=16, BN=64, BK=256) for wide N >= 8192 (mlp_gu!)
+// 3-stage cp.async + 1 __syncthreads()/group + coalesced sc_off_gm via cp.async!
+// 13.0 KB A + 27.6 KB W + 0.8 KB so = 41.4 KB smem -> 2 CTAs/SM, 2 full groups in flight!
 // Grid: (ceil(N / 64), ceil(M / 16)), Block: 128
 extern "C" __global__ void gemm_fq4_i8_mma_bn64(
     const uint32_t* __restrict__ qw,
-    const half2* __restrict__ sc_off,
+    const half2* __restrict__ sc_off_gm,
     const int8_t* __restrict__ xq,
     const float* __restrict__ x_scale,
     const float* __restrict__ x_gsum,
@@ -234,10 +360,9 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
-    __shared__ __align__(16) int32_t s_A[2][16][68];
-    __shared__ __align__(16) uint32_t s_W[2][64][36];
-    __shared__ float s_gsum[2][16];
-    __shared__ half2 s_so[2][64];
+    __shared__ __align__(16) int32_t s_A[3][16][68];
+    __shared__ __align__(16) uint32_t s_W[3][64][36];
+    __shared__ __align__(16) half2 s_so[3][64];
 
     int wn0 = wid * 16;
     int wn1 = wid * 16 + 8;
@@ -266,29 +391,32 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
             cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
         }
-        cp_async_commit();
         if (threadIdx.x < 16) {
-            int gm = m_base + threadIdx.x;
-            s_gsum[stage][threadIdx.x] = (gm < M) ? x_gsum[(size_t)gm * n_groups + g] : 0.0f;
+            int gn4 = n_cta + (threadIdx.x << 2);
+            const void* src = (gn4 + 3 < N) ? (const void*)(sc_off_gm + (size_t)g * N + gn4) : (const void*)sc_off_gm;
+            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
         }
-        if (threadIdx.x < 64) {
-            int gn = n_cta + threadIdx.x;
-            s_so[stage][threadIdx.x] = (gn < N) ? sc_off[(size_t)gn * n_groups + g] : __halves2half2(__float2half(0.0f), __float2half(0.0f));
-        }
+        cp_async_commit();
     };
 
     issue_stage(0, 0);
+    if (n_groups > 1) issue_stage(1, 1);
+
+    int gm0 = m_base + gid;
+    int gm8 = gm0 + 8;
 
     for (int g = 0; g < n_groups; g++) {
-        int cur = g & 1;
-        int nxt = cur ^ 1;
+        int cur = g % 3;
         if (g + 1 < n_groups) {
-            issue_stage(nxt, g + 1);
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
         }
         __syncthreads();
+
+        if (g + 2 < n_groups) {
+            issue_stage((g + 2) % 3, g + 2);
+        }
 
         int c00 = 0, c01 = 0, c02 = 0, c03 = 0;
         int c10 = 0, c11 = 0, c12 = 0, c13 = 0;
@@ -325,8 +453,8 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
             );
         }
 
-        float gs0 = s_gsum[cur][gid];
-        float gs8 = s_gsum[cur][gid + 8];
+        float gs0 = (gm0 < M) ? __ldg(&x_gsum[(size_t)gm0 * n_groups + g]) : 0.0f;
+        float gs8 = (gm8 < M) ? __ldg(&x_gsum[(size_t)gm8 * n_groups + g]) : 0.0f;
         float2 f00 = __half22float2(s_so[cur][wn0 + 2 * tid]);
         float2 f01 = __half22float2(s_so[cur][wn0 + 2 * tid + 1]);
         a00 = __fmaf_rn(f00.x, __fmaf_rn(f00.y, gs0, (float)c00), a00);
@@ -340,11 +468,8 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
         a11 = __fmaf_rn(f11.x, __fmaf_rn(f11.y, gs0, (float)c11), a11);
         a12 = __fmaf_rn(f10.x, __fmaf_rn(f10.y, gs8, (float)c12), a12);
         a13 = __fmaf_rn(f11.x, __fmaf_rn(f11.y, gs8, (float)c13), a13);
-        __syncthreads();
     }
 
-    int gm0 = m_base + gid;
-    int gm8 = gm0 + 8;
     int gn00 = n_cta + wn0 + 2 * tid;
     int gn01 = gn00 + 1;
     int gn10 = n_cta + wn1 + 2 * tid;
@@ -738,7 +863,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
     __shared__ __align__(16) int32_t s_A[2][16][68];   // 8.7 KB
     __shared__ __align__(16) uint32_t s_W[2][64][36];  // 18.4 KB
     __shared__ float s_gsum[2][16];
-    __shared__ half2 s_so[2][64];
+    __shared__ __align__(16) half2 s_so[2][64];
     __shared__ float sm_tv[16][4];
     __shared__ int32_t sm_ti[16][4];
     __shared__ float sm_xs[16];
@@ -785,13 +910,14 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
                 const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
                 cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
             }
+            if (threadIdx.x < 16) {
+                int gn4 = n_cta + (threadIdx.x << 2);
+                const void* src = (gn4 + 3 < N) ? (const void*)(sc_off + (size_t)g * N + gn4) : (const void*)sc_off;
+                cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
+            }
             cp_async_commit();
             if (threadIdx.x < 16) {
-                s_gsum[stage][threadIdx.x] = (threadIdx.x < M) ? x_gsum[(size_t)threadIdx.x * n_groups + g] : 0.0f;
-            }
-            if (threadIdx.x < 64) {
-                int gn = n_cta + threadIdx.x;
-                s_so[stage][threadIdx.x] = (gn < N) ? sc_off[(size_t)gn * n_groups + g] : __halves2half2(__float2half(0.0f), __float2half(0.0f));
+                s_gsum[stage][threadIdx.x] = (threadIdx.x < M) ? __ldg(&x_gsum[(size_t)threadIdx.x * n_groups + g]) : 0.0f;
             }
         };
 
@@ -962,7 +1088,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
     __shared__ __align__(16) int32_t s_A[64][68];
     __shared__ __align__(16) uint32_t s_W[2][64][36];
     __shared__ float s_gsum[64];
-    __shared__ half2 s_so[2][64];
+    __shared__ __align__(16) half2 s_so[2][64];
 
     // 8 warps = 4 M-slices (wm = wid >> 1 -> 0..3, 16 M each) x 2 N-slices (wn = wid & 1 -> 0..1, 32 N = 4 n8 each)
     int wm = wid >> 1;
@@ -988,9 +1114,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
             cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
         }
-        if (threadIdx.x < 64) {
-            int gn = n_cta + threadIdx.x;
-            s_so[stage][threadIdx.x] = (gn < N) ? sc_off[(size_t)gn * n_groups + g] : __halves2half2(__float2half(0.0f), __float2half(0.0f));
+        if (threadIdx.x < 16) {
+            int gn4 = n_cta + (threadIdx.x << 2);
+            const void* src = (gn4 + 3 < N) ? (const void*)(sc_off + (size_t)g * N + gn4) : (const void*)sc_off;
+            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
         }
     };
     auto issue_a = [&](int g) {
@@ -1116,7 +1243,7 @@ extern "C" __global__ void gemm_fq4_i8_mma_prefill(
     __shared__ __align__(16) int32_t s_A[2][32][68];
     __shared__ __align__(16) uint32_t s_W[2][64][36];
     __shared__ float s_gsum[2][32];
-    __shared__ half2 s_so[2][64];
+    __shared__ __align__(16) half2 s_so[2][64];
 
     float acc[2][2][4];
     #pragma unroll
@@ -1151,14 +1278,15 @@ extern "C" __global__ void gemm_fq4_i8_mma_prefill(
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
             cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
         }
+        if (threadIdx.x < 16) {
+            int gn4 = n_cta + (threadIdx.x << 2);
+            const void* src = (gn4 + 3 < N) ? (const void*)(sc_off + (size_t)g * N + gn4) : (const void*)sc_off;
+            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
+        }
         cp_async_commit();
         if (threadIdx.x < 32) {
             int gm = m_cta + threadIdx.x;
-            s_gsum[stage][threadIdx.x] = (gm < M) ? x_gsum[(size_t)gm * n_groups + g] : 0.0f;
-        }
-        if (threadIdx.x < 64) {
-            int gn = n_cta + threadIdx.x;
-            s_so[stage][threadIdx.x] = (gn < N) ? sc_off[(size_t)gn * n_groups + g] : __halves2half2(__float2half(0.0f), __float2half(0.0f));
+            s_gsum[stage][threadIdx.x] = (gm < M) ? __ldg(&x_gsum[(size_t)gm * n_groups + g]) : 0.0f;
         }
     };
 

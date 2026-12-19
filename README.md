@@ -14,26 +14,29 @@
 `mgx` runs **Meta's `Muse-Glimmer-1.5-30B`** (29.6B dense hybrid SWA-2048 / Global-NoPE LLM + official 5-layer **DFlash-2** block-16 drafter) natively in **zero-Python Rust + CUDA (`sm_86`)** on dual RTX 3090 desktops — including asymmetric PCIe 4.0 x16 + PCIe 3.0 x4 PCH slots with no NVLink and no NCCL.
 
 <p align="center">
-  <img src="assets/mgx-buckyball-ze-turn1.png" width="96%" alt="mgx Turn 1: 3D C60 Buckyball in 44x20 ANSI Braille PTY (204.0 tok/s, exact ZE speculation at T=1.0)"><br>
-  <img src="assets/mgx-buckyball-ze-turn2.png" width="96%" alt="mgx Turn 2 Burst-Edit: Golden Pentagons + Orbiting Electron + HUD (285.3 tok/s, 8.80 tok/step, exact ZE + SuffixDrafterV5 at T=1.0)">
+  <img src="assets/mgx-buckyball-ze-turn1.png" width="96%" alt="mgx Turn 1: 3D C60 Buckyball in 44x20 ANSI Braille PTY (229.3 tok/s, exact ZE speculation at T=1.0)"><br>
+  <img src="assets/mgx-buckyball-ze-turn2.png" width="96%" alt="mgx Turn 2 Burst-Edit: Golden Pentagons + Orbiting Electron + HUD (283.7 tok/s, 8.70 tok/step, exact ZE + M=32 SuffixDrafterV5 at T=1.0)">
 </p>
 
 ---
 
 ## Core Features
 
-- **Exact Meta QAD `FRAC_Q4_G256` × Dynamic INT8 (`W4A8`) Kernels (`sm_86`):** Unpacks Meta's 4-bit asymmetric group-256 weights `(q + offset_g) * scale_g` directly into signed INT8 with 1 shift + 1 mask (0.25 INT ops/weight). Achieves **0.0003 logit parity** vs PyTorch W4A8 (`16.8838` vs `16.8835`) with dedicated SM86 kernels across all regimes:
-  - **Decode (`M <= 4`):** 2-row/warp coalesced `__dp4a` GEMV (~755 GB/s HBM under 230 W cap).
-  - **Verify (`M = 5..32`):** 2-stage `cp.async` bank-conflict-free SM86 INT8 Tensor Core GEMM (`mma.sync.m16n8k32`).
-  - **Prefill (`M >= 64`):** 8-warp `BM=64, BN=64, BK=256` 2-stage `cp.async` INT8 Tensor Core GEMM (`-60.3 ms` on `pp=512`).
-  - **Fused 2-GPU Top-K `lm_head`:** 2-stage `cp.async` `BN=64` fused Top-4/CTA exact FQ4 projection (**0.60 ms** at `M=16`, zero 6.5 MB logit buffer; optional Basalt 2-bit Q2 proxy via `MGX_Q2_HEAD=1`).
-- **NCCL-Free Asymmetric TP=2 + Dual-GPU CUDA Graphs:** Coherent sync flags + Write-Combined payload over pinned mapped host memory (`ld.global.cv.v4.u32` + `cuStreamWriteValue32_v2`/`cuStreamWaitValue32_v2`), adaptive BF16 (`M < 4`) / vectorized block-32 `Q8_0` (`M >= 4`), and fused All-Reduce + PostNorm + Residual + PreNorm + Dynamic INT8 Quant epilogue.
+- **Exact Meta QAD `FRAC_Q4_G256` × Dynamic INT8 (`W4A8`) Kernels (`sm_86`):** Unpacks Meta's 4-bit asymmetric group-256 weights `(q + offset_g) * scale_g` directly into signed INT8 with 1 shift + 1 mask (0.25 INT ops/weight). Achieves **0.0003 logit parity** (TP=2) / **0.092 logit parity** (BF16 PP=2) vs PyTorch W4A8 with dedicated SM86 kernels across all regimes:
+  - **Decode (`M <= 4`):** 2-row/warp coalesced `__dp4a` GEMV (~755 GB/s HBM under 230 W cap; **14.31 ms/tok = 69.9 tok/s** dense).
+  - **Verify (`M = 16`):** **3-stage `cp.async`** SM86 INT8 Tensor Core GEMMs with coalesced group-major `sc_off_gm` (`[n_groups, N]` loaded inside `cp.async`), 1 single `__syncthreads()` per K-group, and shape-aware `BN=64` (`mlp_gu` at **743 GB/s**) / `BN=32` (`qkvg`/`o_proj`/`mlp_dn`) dispatch (**9.75 ms** total GEMMs across all 52 layers, **`22.48 ms/step`** graphed).
+  - **Wide Burst-Edit Verify (`M = 32`):** `BM=32, BN=64` single-weight-read Tensor Core GEMM + 4-way split-KV attention + sliced fused Top-K `lm_head` inside a dedicated Dual-GPU CUDA Graph (**`37.53 ms/step`** -> **791.4 tok/s** pure lossless `T=1.0` code editing!).
+  - **Prefill (`M >= 64`):** 8-warp `BM=64, BN=64, BK=256` 2-stage `cp.async` INT8 Tensor Core GEMM.
+  - **Fused 2-GPU Top-K `lm_head`:** 2-stage `cp.async` `BN=64` coalesced `sc_off_gm` fused Top-4/CTA exact FQ4 projection (**0.52 ms** at `M=16`, zero 6.5 MB logit buffer; optional Basalt 2-bit Q2 proxy via `MGX_Q2_HEAD=1`).
+- **Hybrid Dual-Resident PP=2 Prefill + NCCL-Free Asymmetric TP=2 Decode:**
+  - **Prefill (PP=2, default, opt-out `MGX_PP2_PREFILL=0`):** Mirrors the complement half of each GPU's pipeline layers (`+3.28 GB/GPU` weights + `+0.24 GB/GPU` shadow KV; total **11.11 / 11.15 GB** at `ctx=131072`) so GPU0 runs full layers `0..25` and GPU1 runs full layers `26..51` across micro-batches (`MB=128`) with **zero TP=2 all-reduces** and a single ~3 ms bidirectional DMA KV sync — pushing `pp=512` to **1,952 tok/s (`1.49×`)** and `pp=2048` single-pipeline streaming to **2,010 tok/s**!
+  - **Decode / Verify (TP=2 Dual-GPU CUDA Graphs):** Coherent sync flags + Write-Combined payload over pinned mapped host memory (`ld.global.cv.v4.u32` + `cuStreamWriteValue32_v2`/`cuStreamWaitValue32_v2`), adaptive BF16 (`M < 4`) / vectorized block-32 `Q8_0` (`M >= 4`; opt-in `Q4_0` via `MGX_TP2_Q4=1|2`), and fused All-Reduce + PostNorm + Residual + PreNorm + Dynamic INT8 Quant epilogue.
 - **Grouped-Head (`G=16`) SM86 FP16 Tensor Core FlashAttention & Hybrid KV Cache:** Loads each K/V tile once across all 16 Q heads per GPU, with 2-token/CTA prefill attention (`attn_gqa16_tc_prefill2`), `__constant__` RoPE `inv_freq` LUT, lossless BF16 SWA-2048 ring buffers (39 layers), and per-token-head INT8 Global NoPE KV cache (13 layers, **0.49 GB/GPU at 131K context**).
-- **Dual-GPU DFlash-2 + Zero Entropy Speculation (`ZE` / `MZE`) + Lossless `SuffixDrafterV5`:**
-  - Runs the 5-layer bidirectional DFlash-2 drafter (`DFlashGroupedConv` + SM86 FP16 Tensor-Core split-KV attention + 2-GPU split FQ4 `lm_head` + lossless BF16 `CandidateSelector`) in **3.4–4.0 ms/step** (`1.80 GB` GPU0 VRAM) with target context commit overlapped on GPU0's side stream (`0.0–0.25 ms` amortized).
+- **Dual-GPU DFlash-2 + Zero Entropy Speculation (`ZE` / `MZE`) + Lossless Wide `M=32` `SuffixDrafterV5`:**
+  - Runs the 5-layer bidirectional DFlash-2 drafter (`DFlashGroupedConv` + SM86 FP16 Tensor-Core split-KV attention + 2-GPU split FQ4 `lm_head` + lossless BF16 `CandidateSelector`) in **3.1 ms/step** (`1.80 GB` GPU0 VRAM) with target context commit overlapped on GPU0's side stream (`0.0–0.25 ms` amortized).
   - **`--spec-mode ze` (default, 100% distributionally exact):** Implements Stanford *Zero Entropy Speculation* (`arXiv:2612.25280`), turning DFlash-2's `15×16×16` bilinear Markov lattice into a **16-node speculative tree** verified inside the same `M=16` CUDA graph via deterministic Exponential-Race sampling — mathematically identical to standard `T=1.0, top_p=0.95, top_k=64` sampling.
-  - **`--spec-mode mze` (opt-in, monotone):** Relaxes tree verification to accept drafted children with `p_target(child) >= p_target(race_winner)`, trading strict distributional exactness for another +15–30% speed (`230–359 tok/s`).
-  - **`--burst-edit` (`SuffixDrafterV5`):** Raw Prompt Suffix Automaton (up to 32K) + Lazy JSON-escape/`+`-diff/`-`-diff Shadow SAM + O(1) Cursor Lock-On, verified **losslessly at `T=1.0`** via `ZE`/`MZE` (`285.3 tok/s`, `8.80 tok/step` on live multi-turn edits).
+  - **`--spec-mode mze` (opt-in, monotone):** Relaxes tree verification to accept drafted children with `p_target(child) >= p_target(race_winner)`, trading strict distributional exactness for another +15–35% speed (**240–368 tok/s**).
+  - **`--burst-edit` (`SuffixDrafterV5` + Wide `M=32` Verify):** Raw Prompt Suffix Automaton (up to 32K) + Lazy JSON-escape/`+`-diff/` `-diff Shadow SAM + O(1) Cursor Lock-On. On high-confidence copy bursts (`cursor locked` or `>= 10`-token SAM match with `>= 31` continuation tokens), dispatches a **32-token CUDA-graphed linear verify** verified **losslessly at `T=1.0`** via `ZE`/`MZE` — hitting **791.4 tok/s (`29.96 tok/step`)** on pure code edits and **283.7–307.4 tok/s** on multi-turn reasoning + edit workloads!
 - **Single-Binary OpenAI & Anthropic Server + Embedded WebUI:** Serves `/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/props`, `/slots`, `/health`, automatic KV prefix reuse, and an embedded llama.cpp WebUI at `/`.
 
 ---
@@ -42,13 +45,14 @@
 
 ### Core Engine Progression
 
-| Benchmark (`2× RTX 3090`, 230 W cap, PCIe 4.0 x16 + PCIe 3.0 x4) | Baseline (`linear`) | `--spec-mode ze` (100% exact) | `--spec-mode mze` (opt-in) |
+| Benchmark (`2× RTX 3090`, 230 W cap, PCIe 4.0 x16 + PCIe 3.0 x4) | Baseline (`linear`, TP=2) | Wave 5 `--spec-mode ze` (100% exact) | Wave 5 `--spec-mode mze` (opt-in) |
 |---|---:|---:|---:|
-| GPU0 / GPU1 VRAM (`ctx=131072` + DFlash-2) | 9.70 / 7.54 GB | **9.13 / 7.33 GB** (`-570 MB`) | **9.13 / 7.33 GB** |
-| Prefill `pp=512` (TP=2) | 446 ms (1,148 tok/s) | **389.9 ms (1,313 tok/s)** | **389.9 ms (1,313 tok/s)** |
-| Dense Decode `M=1` / Verify `M=16` (TP=2 Graphs) | 15.0 / 25.5 ms | **15.06 / 25.49 ms** | **15.06 / 25.49 ms** |
-| DFlash-2 Draft + Ctx Commit Latency | 4.8 + 0.8 ms | **3.4–4.0 + 0.0–0.25 ms** | **3.4–4.0 + 0.0–0.25 ms** |
-| Dijkstra Python (`384 tok, T=1.0, top_p=0.95, top_k=64`) | 177.4 tok/s (5.33/step) | **198.8 tok/s (6.00/step)** | **230.0 tok/s (6.98/step)** |
+| GPU0 / GPU1 VRAM (`ctx=131072` + DFlash-2 + PP=2 dual-resident) | 9.70 / 7.54 GB | **12.91 / 11.15 GB** (`9.13 / 7.33 GB` w/ `MGX_PP2_PREFILL=0`) | **12.91 / 11.15 GB** |
+| Prefill `pp=512` / `pp=2048` | 446 ms (1,148 tok/s) / — | **262.3 ms (1,952 tok/s)** / **1,019 ms (2,010 tok/s)** | **262.3 ms (1,952 tok/s)** / **1,019 ms (2,010 tok/s)** |
+| Dense Decode `M=1` / Verify `M=16` / Wide Verify `M=32` (TP=2 Graphs) | 15.0 / 25.5 / — ms | **14.31 / 22.48 / 37.53 ms** | **14.31 / 22.48 / 37.53 ms** |
+| DFlash-2 Draft + Ctx Commit Latency | 4.8 + 0.8 ms | **3.1 + 0.0–0.25 ms** | **3.1 + 0.0–0.25 ms** |
+| Dijkstra Python (`384 tok, T=1.0, top_p=0.95, top_k=64`) | 177.4 tok/s (5.33/step) | **220.2 tok/s (6.00/step)** | **243.3 tok/s** |
+| Pure Code Burst-Edit (`1,678 tok, T=1.0, no-think, M=32 ZE`) | — | **791.4 tok/s (`29.96 tok/step`)** | — |
 
 ### Live Buckyball & Coding Gauntlet (`T=1.0, top_p=0.95, top_k=64, effort=low, --burst-edit`)
 
@@ -56,12 +60,14 @@ Measured end-to-end against `mgx serve` via [`probes/buckyball_gauntlet.py`](pro
 
 | Task | `--spec-mode ze` (100% exact) | `--spec-mode mze` (monotone) |
 |---|---:|---:|
-| Turn 1: 3D C60 Buckyball (44×20 ANSI Braille PTY, 12 frames) | **PASS** — **204.0 tok/s** (`6.17/step`, 3,074 tok) | **234.2 tok/s** (`7.13/step`, 2,788 tok, 12 frames) |
-| Turn 2: Live Burst-Edit (Golden Pentagons + Electron + HUD) | **PASS** — **285.3 tok/s** (**`8.80/step`**, 3,669 tok) | **265.0 tok/s** (`8.25/step`, 3,761 tok, 12 frames) |
-| `planner_dp` (O(N log N) weighted interval scheduling) | **PASS** — **228.4 tok/s** (`6.78/step`, TTFT 221 ms) | **PASS** — **239.1 tok/s** (`7.11/step`, TTFT 222 ms) |
-| `repair_sse` (chunked UTF-8/JSON incremental SSE parser) | **PASS** — **202.2 tok/s** (`6.02/step`, TTFT 222 ms) | **PASS** — **225.3 tok/s** (`6.71/step`, TTFT 223 ms) |
-| `frame_meter` (exact 9-char progress meter + half-up rounding) | **PASS** — **210.1 tok/s** (`6.29/step`, TTFT 256 ms) | **PASS** — **358.8 tok/s** (**`10.33/step`**, TTFT 257 ms) |
-| `ledger_csv` (bank/ledger integer-cent reconciliation) | **PASS** — **226.3 tok/s** (`6.69/step`, TTFT 120 ms) | **PASS** — **274.7 tok/s** (`8.15/step`, TTFT 121 ms) |
+| Turn 1: 3D C60 Buckyball (44×20 ANSI Braille PTY, 12 frames) | **PASS** — **229.3 tok/s** (`6.26/step`, 2,949 tok) | **PASS** — **252.0 tok/s** (`6.91/step`, 2,881 tok) |
+| Turn 2: Live Burst-Edit (Golden Pentagons + Electron + HUD) | **PASS** — **283.7 tok/s** (`8.70/step`, 3,897 tok) | **PASS** — **307.4 tok/s** (`9.44/step`, 3,774 tok) |
+| `planner_dp` (O(N log N) weighted interval scheduling) | **PASS** — **234.5 tok/s** (`6.22/step`, TTFT 189 ms) | **PASS** — **314.9 tok/s** (`8.34/step`, TTFT 184 ms) |
+| `repair_sse` (chunked UTF-8/JSON incremental SSE parser) | **PASS** — **234.1 tok/s** (`6.23/step`, TTFT 189 ms) | **PASS** — **240.2 tok/s** (`6.39/step`, TTFT 193 ms) |
+| `frame_meter` (exact 9-char progress meter + half-up rounding) | **PASS** — **218.1 tok/s** (`5.90/step`, TTFT 222 ms) | **PASS** — **367.8 tok/s** (**`10.28/step`**, TTFT 214 ms) |
+| `ledger_csv` (bank/ledger integer-cent reconciliation) | **PASS** — **246.4 tok/s** (`6.57/step`, TTFT 117 ms) | **PASS** — **273.5 tok/s** (`7.34/step`, TTFT 117 ms) |
+
+> **Note on `Q4_0` TP=2 exchange (`MGX_TP2_Q4=1|2`, opt-in):** Block-32 symmetric `Q4_0` halves PCIe activation traffic vs `Q8_0` and drops `M=16` verify latency from `22.71 → 20.32 ms` (`-10.5%`), but its `~0.065` logit noise reduces DFlash-2 greedy acceptance by `-15.5%` (`6.40 → 5.41 tok/step`), making end-to-end speculative decode `-5.2%` slower (`235.1 → 222.8 tok/s`). Lossless `Q8_0` therefore remains the default.
 
 ---
 

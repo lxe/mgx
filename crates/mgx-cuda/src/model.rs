@@ -16,7 +16,10 @@ use std::collections::HashMap;
 
 use crate::dflash2::{DFlash2Engine, DraftBlockResult, DFLASH_NUM_SLOTS, DFLASH_TAPS};
 use crate::gpu::{Arg, Buf, Gpu, GraphExec, HostBuf, Kernel};
-use crate::handoff::{Topology, Tp2Exchange, SLOT_SC_OFFSET, SYNC_SLOT_LM_HEAD, TOPK_EXCHANGE};
+use crate::handoff::{
+    Topology, Tp2Exchange, SLOT_SC_OFFSET, SYNC_SLOT_LM_HEAD, SYNC_SLOT_PP_FINAL_XQ,
+    SYNC_SLOT_PP_MB0, TOPK_EXCHANGE,
+};
 use crate::weights::{Fq4Matrix, RankWeights, Q2_SCREEN_CTAS};
 
 pub const SWA_RING_CAP: usize = 2592;
@@ -47,8 +50,14 @@ struct RankKernels {
     compact_tree_taps: Kernel,
     tp2_publish_bf16_wc: Kernel,
     tp2_publish_q8_wc: Kernel,
+    tp2_publish_q4_wc: Kernel,
     tp2_reduce_postnorm_res_fused: Kernel,
+    tp2_pull_bf16_rmsnorm_quant: Kernel,
+    tp2_publish_df_xq_wc: Kernel,
+    tp2_pull_df_xq_to_vram: Kernel,
     capture_tap_bf16: Kernel,
+    capture_tap_compact2_bf16: Kernel,
+    scatter_taps_34_bf16: Kernel,
 }
 
 impl RankKernels {
@@ -77,8 +86,14 @@ impl RankKernels {
             compact_tree_taps: gpu.kernel("compact_tree_taps")?,
             tp2_publish_bf16_wc: gpu.kernel("tp2_publish_bf16_wc")?,
             tp2_publish_q8_wc: gpu.kernel("tp2_publish_q8_wc")?,
+            tp2_publish_q4_wc: gpu.kernel("tp2_publish_q4_wc")?,
             tp2_reduce_postnorm_res_fused: gpu.kernel("tp2_reduce_postnorm_res_fused")?,
+            tp2_pull_bf16_rmsnorm_quant: gpu.kernel("tp2_pull_bf16_rmsnorm_quant")?,
+            tp2_publish_df_xq_wc: gpu.kernel("tp2_publish_df_xq_wc")?,
+            tp2_pull_df_xq_to_vram: gpu.kernel("tp2_pull_df_xq_to_vram")?,
             capture_tap_bf16: gpu.kernel("capture_tap_bf16")?,
+            capture_tap_compact2_bf16: gpu.kernel("capture_tap_compact2_bf16")?,
+            scatter_taps_34_bf16: gpu.kernel("scatter_taps_34_bf16")?,
         })
     }
 }
@@ -94,11 +109,16 @@ struct RankKv {
 }
 
 impl RankKv {
-    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, max_ctx: usize, tp_size: usize) -> Result<Self> {
+    fn alloc_counts(
+        gpu: &Gpu,
+        cfg: &MuseGlimmerConfig,
+        max_ctx: usize,
+        tp_size: usize,
+        n_swa: usize,
+        n_glob: usize,
+    ) -> Result<Self> {
         let n_kv = cfg.num_key_value_heads / tp_size;
         let hd = cfg.head_dim;
-        let n_swa = cfg.num_sliding_layers();
-        let n_glob = cfg.num_global_layers();
 
         let swa_bytes = SWA_RING_CAP * n_kv * hd * 2;
         let glob_bytes = max_ctx * n_kv * hd;
@@ -133,20 +153,36 @@ impl RankKv {
             vram_bytes,
         })
     }
+
+    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, max_ctx: usize, tp_size: usize) -> Result<Self> {
+        Self::alloc_counts(
+            gpu,
+            cfg,
+            max_ctx,
+            tp_size,
+            cfg.num_sliding_layers(),
+            cfg.num_global_layers(),
+        )
+    }
 }
 
 struct RankScratch {
     pos_dev: Buf,
+    pos_dev_arr: Buf, // [32] i32 for concurrent PP=2 micro-batches
     h: Buf,
     xq: Buf,
     x_scale: Buf,
     x_gsum: Buf,
+    xq_sub: Buf,      // [128, max_k] i8 for PP=2 sub-layer quant without clobbering xq
+    x_scale_sub: Buf, // [128] f32
+    x_gsum_sub: Buf,  // [128, max_k/256] f32
     qkvg: Buf,
     q_rot: Buf,
     part_o: Buf,
     part_ml: Buf,
     mlp_gu: Buf,
     partial_h: Buf,
+    partial_peer: Buf, // [128, H] bf16 for PP=2 local complement-half output
     logits: Buf,
     tk_part_val: Buf,
     tk_part_id: Buf,
@@ -158,11 +194,12 @@ struct RankScratch {
     tree_pos_off: Buf, // [16] i32
     tree_mask: Buf,    // [16] u16
     tree_path: Buf,    // [16] i32
-    tap_buf: Buf, // [MAX_CHUNK_M, 5 * H] bf16 (rank 0 only, tiny empty on rank 1)
+    tap_buf: Buf,      // [MAX_CHUNK_M, 5 * H] bf16 (rank 0 only)
+    tap_buf2: Buf,     // [MAX_CHUNK_M, 2 * H] bf16 (PP=2 compact taps 37 & 49 exchange)
 }
 
 impl RankScratch {
-    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize) -> Result<Self> {
+    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize, has_pp: bool) -> Result<Self> {
         let h = cfg.hidden_size;
         let n_q = cfg.num_attention_heads / tp_size;
         let q_loc = n_q * cfg.head_dim;
@@ -170,32 +207,43 @@ impl RankScratch {
         let i_loc = cfg.intermediate_size / tp_size;
         let v_loc = cfg.vocab_size / tp_size;
         let max_k = h.max(i_loc);
+        let pp_mb_max = 256usize;
 
         Ok(Self {
             pos_dev: gpu.alloc_zeroed(4)?,
+            pos_dev_arr: gpu.alloc_zeroed(32 * 4)?,
             h: gpu.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
             xq: gpu.alloc_zeroed(MAX_CHUNK_M * max_k)?,
             x_scale: gpu.alloc_zeroed(MAX_CHUNK_M * 4)?,
             x_gsum: gpu.alloc_zeroed(MAX_CHUNK_M * (max_k / 256) * 4)?,
+            xq_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * max_k)? } else { Buf::empty(gpu.ctx) },
+            x_scale_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * 4)? } else { Buf::empty(gpu.ctx) },
+            x_gsum_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * (max_k / 256) * 4)? } else { Buf::empty(gpu.ctx) },
             qkvg: gpu.alloc_zeroed(MAX_CHUNK_M * (2 * q_loc + 2 * kv_loc) * 2)?,
             q_rot: gpu.alloc_zeroed(MAX_CHUNK_M * q_loc * 2)?,
             part_o: gpu.alloc_zeroed(MAX_CHUNK_M * n_q * MAX_ATTN_SPLITS * 128 * 4)?,
             part_ml: gpu.alloc_zeroed(MAX_CHUNK_M * n_q * MAX_ATTN_SPLITS * 2 * 4)?,
             mlp_gu: gpu.alloc_zeroed(MAX_CHUNK_M * 2 * i_loc * 2)?,
             partial_h: gpu.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
+            partial_peer: if has_pp { gpu.alloc_zeroed(pp_mb_max * h * 2)? } else { Buf::empty(gpu.ctx) },
             logits: gpu.alloc_zeroed(16 * v_loc * 4)?,
-            tk_part_val: gpu.alloc_zeroed(16 * Q2_SCREEN_CTAS * 4 * 4)?,
-            tk_part_id: gpu.alloc_zeroed(16 * Q2_SCREEN_CTAS * 4 * 4)?,
-            tk_val: gpu.alloc_zeroed(16 * TOPK_EXCHANGE * 4)?,
-            tk_id: gpu.alloc_zeroed(16 * TOPK_EXCHANGE * 4)?,
-            q2_gsum32: gpu.alloc_zeroed(16 * (h / 32) * 4)?,
-            q2_cand_val: gpu.alloc_zeroed(16 * Q2_SCREEN_CTAS * 2 * 4)?,
-            q2_cand_id: gpu.alloc_zeroed(16 * Q2_SCREEN_CTAS * 2 * 4)?,
+            tk_part_val: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_part_id: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_val: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
+            tk_id: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
+            q2_gsum32: gpu.alloc_zeroed(32 * (h / 32) * 4)?,
+            q2_cand_val: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)?,
+            q2_cand_id: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)?,
             tree_pos_off: gpu.alloc_zeroed(16 * 4)?,
             tree_mask: gpu.alloc_zeroed(16 * 2)?,
             tree_path: gpu.alloc_zeroed(16 * 4)?,
             tap_buf: if rank == 0 {
                 gpu.alloc_zeroed(MAX_CHUNK_M * 5 * h * 2)?
+            } else {
+                Buf::empty(gpu.ctx)
+            },
+            tap_buf2: if has_pp {
+                gpu.alloc_zeroed(MAX_CHUNK_M * 2 * h * 2)?
             } else {
                 Buf::empty(gpu.ctx)
             },
@@ -208,6 +256,7 @@ struct RankState {
     k: RankKernels,
     w: RankWeights,
     kv: RankKv,
+    pp_peer_kv: Option<RankKv>,
     s: RankScratch,
 }
 
@@ -219,6 +268,7 @@ pub struct MgxEngine {
     pub use_graphs: bool,
     embed: HostEmbedTable,
     host_emb_stage: HostBuf,
+    host_pp_kv: Option<HostBuf>,
     ranks: Vec<RankState>,
     exchange: Option<Tp2Exchange>,
     graphs: HashMap<(usize, usize, bool), Vec<GraphExec>>,
@@ -240,26 +290,45 @@ impl MgxEngine {
         }
 
         let mut ranks = Vec::with_capacity(tp_size);
+        let mut any_pp = false;
         for r in 0..tp_size {
             let gpu = Gpu::new(r as i32)?;
             let k = RankKernels::load(&gpu)?;
             let w = RankWeights::load(&gpu, mgx, &cfg, r, tp_size)?;
             let kv = RankKv::alloc(&gpu, &cfg, max_ctx, tp_size)?;
-            let s = RankScratch::alloc(&gpu, &cfg, r, tp_size)?;
+            let has_pp = !w.pp_peer.is_empty();
+            any_pp |= has_pp;
+            let pp_peer_kv = if has_pp {
+                let (l0, l1) = if r == 0 { (0, w.pp_split) } else { (w.pp_split, cfg.num_hidden_layers) };
+                let n_swa_own = (l0..l1).filter(|&l| cfg.is_sliding(l)).count();
+                let n_glob_own = (l1 - l0) - n_swa_own;
+                Some(RankKv::alloc_counts(&gpu, &cfg, max_ctx, tp_size, n_swa_own, n_glob_own)?)
+            } else {
+                None
+            };
+            let s = RankScratch::alloc(&gpu, &cfg, r, tp_size, has_pp)?;
+            let kv_tot = kv.vram_bytes + pp_peer_kv.as_ref().map(|x| x.vram_bytes).unwrap_or(0);
             eprintln!(
-                "[mgx] GPU{} ({}): weights {:.2} GB + KV(ctx={}) {:.2} GB = {:.2} GB",
+                "[mgx] GPU{} ({}): weights {:.2} GB{} + KV(ctx={}) {:.2} GB = {:.2} GB",
                 r,
                 gpu.name,
                 w.vram_bytes as f64 / 1e9,
+                if has_pp { " (TP=2+PP=2)" } else { "" },
                 max_ctx,
-                kv.vram_bytes as f64 / 1e9,
-                (w.vram_bytes + kv.vram_bytes) as f64 / 1e9
+                kv_tot as f64 / 1e9,
+                (w.vram_bytes + kv_tot) as f64 / 1e9
             );
-            ranks.push(RankState { gpu, k, w, kv, s });
+            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s });
         }
 
         ranks[0].gpu.bind();
-        let host_emb_stage = HostBuf::new(MAX_CHUNK_M * cfg.hidden_size * 2, false)?;
+        let host_emb_stage = HostBuf::new(crate::handoff::MAX_EXCHANGE_TOKENS * cfg.hidden_size * 2, false)?;
+        let host_pp_kv = if any_pp {
+            // 32 MB coherent pinned host staging for DMA KV sync + compact taps 37/49 transfer
+            Some(HostBuf::new(32 * 1024 * 1024, false)?)
+        } else {
+            None
+        };
         let exchange = if tp_size == 2 {
             Some(Tp2Exchange::new()?)
         } else {
@@ -274,6 +343,7 @@ impl MgxEngine {
             use_graphs: true,
             embed,
             host_emb_stage,
+            host_pp_kv,
             ranks,
             exchange,
             graphs: HashMap::new(),
@@ -303,6 +373,19 @@ impl MgxEngine {
     }
 
     fn launch_fq4_linear(rs: &RankState, mat: &Fq4Matrix, out_ptr: u64, m: usize) -> Result<()> {
+        Self::launch_fq4_linear_from(rs, mat, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, out_ptr, m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_fq4_linear_from(
+        rs: &RankState,
+        mat: &Fq4Matrix,
+        xq_ptr: u64,
+        xsc_ptr: u64,
+        xgs_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+    ) -> Result<()> {
         if m <= 4 {
             let grid = ((mat.n as u32).div_ceil(8), m as u32, 1);
             rs.gpu.launch(
@@ -313,32 +396,35 @@ impl MgxEngine {
                 &[
                     Arg::P(mat.qw.ptr),
                     Arg::P(mat.sc_off.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::P(xq_ptr),
+                    Arg::P(xsc_ptr),
+                    Arg::P(xgs_ptr),
                     Arg::P(out_ptr),
                     Arg::I(mat.n as i32),
                     Arg::I(mat.k as i32),
                 ],
             )
-        } else if m <= 32 {
-            let (kern, bn) = if mat.n >= 8192 {
-                (rs.k.gemm_fq4_i8_mma_bn64, 64u32)
+        } else if m <= 16 {
+            // Wave-5A verified optimal SM86 3-stage cp.async + coalesced sc_off_gm dispatch:
+            // BN=64 for wide mlp_gu (N>=8192: 4.80ms = 743 GB/s), BN=32 for qkvg/o_proj/mlp_dn (2.67ms)!
+            // Wave-5D: m == 32 falls through to BM=32 BN=64 `gemm_fq4_i8_mma_prefill` (single weight read!)
+            let (kern, bn, blk) = if mat.n >= 8192 {
+                (rs.k.gemm_fq4_i8_mma_bn64, 64u32, 128u32)
             } else {
-                (rs.k.gemm_fq4_i8_mma, 32u32)
+                (rs.k.gemm_fq4_i8_mma, 32u32, 128u32)
             };
             let grid = ((mat.n as u32).div_ceil(bn), (m as u32).div_ceil(16), 1);
             rs.gpu.launch(
                 kern,
                 grid,
-                128,
+                blk,
                 0,
                 &[
                     Arg::P(mat.qw.ptr),
-                    Arg::P(mat.sc_off.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::P(mat.sc_off_gm.ptr),
+                    Arg::P(xq_ptr),
+                    Arg::P(xsc_ptr),
+                    Arg::P(xgs_ptr),
                     Arg::P(out_ptr),
                     Arg::I(m as i32),
                     Arg::I(mat.n as i32),
@@ -354,10 +440,10 @@ impl MgxEngine {
                 0,
                 &[
                     Arg::P(mat.qw.ptr),
-                    Arg::P(mat.sc_off.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::P(mat.sc_off_gm.ptr),
+                    Arg::P(xq_ptr),
+                    Arg::P(xsc_ptr),
+                    Arg::P(xgs_ptr),
                     Arg::P(out_ptr),
                     Arg::I(m as i32),
                     Arg::I(mat.n as i32),
@@ -373,10 +459,10 @@ impl MgxEngine {
                 0,
                 &[
                     Arg::P(mat.qw.ptr),
-                    Arg::P(mat.sc_off.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::P(mat.sc_off_gm.ptr),
+                    Arg::P(xq_ptr),
+                    Arg::P(xsc_ptr),
+                    Arg::P(xgs_ptr),
                     Arg::P(out_ptr),
                     Arg::I(m as i32),
                     Arg::I(mat.n as i32),
@@ -406,7 +492,25 @@ impl MgxEngine {
         let i_loc = cfg.intermediate_size / tp;
         let scale = cfg.attn_scale();
         let swa = cfg.sliding_window;
-        let use_q8_wc = m >= 4;
+        // Wave-5C: MGX_TP2_Q4=0 (Q8_0 default for m>=4), 1 (Q4_0 attn+MLP), 2 (Q8_0 attn + Q4_0 MLP)
+        let tp2_q4_mode: u8 = std::env::var("MGX_TP2_Q4")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let attn_wc_mode: u8 = if m < 4 {
+            1
+        } else if tp2_q4_mode == 1 {
+            4
+        } else {
+            2
+        };
+        let mlp_wc_mode: u8 = if m < 4 {
+            1
+        } else if tp2_q4_mode == 1 || tp2_q4_mode == 2 {
+            4
+        } else {
+            2
+        };
         let n_layers = cfg.num_hidden_layers;
 
         // 1. Parameter-free embedding RMSNorm + Layer 0 input_norm + INT8 quant
@@ -436,7 +540,7 @@ impl MgxEngine {
         let mut swa_idx = 0usize;
         let mut glob_idx = 0usize;
 
-        let spec_commit = capture_taps && rs.w.rank == 0 && m == 16 && dflash.is_some();
+        let spec_commit = capture_taps && rs.w.rank == 0 && (m == 16 || m == 32) && dflash.is_some();
 
         for l in 0..n_layers {
             if capture_taps && rs.w.rank == 0 {
@@ -599,7 +703,7 @@ impl MgxEngine {
                 cfg.rms_norm_eps,
                 l * 2,
                 flag_val,
-                use_q8_wc,
+                attn_wc_mode,
                 false,
             )?;
 
@@ -624,7 +728,7 @@ impl MgxEngine {
             let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
                 (rs.w.layers[l + 1].input_norm.ptr, false)
             } else if compute_logits {
-                (rs.w.final_norm.ptr, m > 16)
+                (rs.w.final_norm.ptr, m > 32)
             } else {
                 (0u64, false)
             };
@@ -639,14 +743,14 @@ impl MgxEngine {
                 cfg.rms_norm_eps,
                 l * 2 + 1,
                 flag_val,
-                use_q8_wc,
+                mlp_wc_mode,
                 quant_last_only,
             )?;
         }
 
         if compute_logits {
             // final_norm + INT8 quant was ALREADY fused into layer 51's epilogue!
-            let lm_m = if m <= 16 { m } else { 1 };
+            let lm_m = if m <= 32 { m } else { 1 };
             let out_val_ptr = if rs.w.rank == 1 {
                 ex.unwrap().topk_val_g1()
             } else {
@@ -671,23 +775,26 @@ impl MgxEngine {
                         Arg::I(q2.k as i32),
                     ],
                 )?;
-                rs.gpu.launch(
-                    rs.k.lm_head_q2_screen_i8_mma,
-                    (Q2_SCREEN_CTAS as u32, 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(q2.data.ptr),
-                        Arg::P(q2.scale.ptr),
-                        Arg::P(rs.s.xq.ptr),
-                        Arg::P(rs.s.q2_gsum32.ptr),
-                        Arg::P(rs.s.q2_cand_val.ptr),
-                        Arg::P(rs.s.q2_cand_id.ptr),
-                        Arg::I(lm_m as i32),
-                        Arg::I(q2.n as i32),
-                        Arg::I(q2.k as i32),
-                    ],
-                )?;
+                for chunk_off in (0..lm_m).step_by(16) {
+                    let cm = (lm_m - chunk_off).min(16);
+                    rs.gpu.launch(
+                        rs.k.lm_head_q2_screen_i8_mma,
+                        (Q2_SCREEN_CTAS as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(q2.data.ptr),
+                            Arg::P(q2.scale.ptr),
+                            Arg::P(rs.s.xq.ptr + (chunk_off * q2.k) as u64),
+                            Arg::P(rs.s.q2_gsum32.ptr + (chunk_off * (q2.k / 32) * 4) as u64),
+                            Arg::P(rs.s.q2_cand_val.ptr + (chunk_off * Q2_SCREEN_CTAS * 2 * 4) as u64),
+                            Arg::P(rs.s.q2_cand_id.ptr + (chunk_off * Q2_SCREEN_CTAS * 2 * 4) as u64),
+                            Arg::I(cm as i32),
+                            Arg::I(q2.n as i32),
+                            Arg::I(q2.k as i32),
+                        ],
+                    )?;
+                }
                 rs.gpu.launch(
                     rs.k.lm_head_fq4_rescore_top128,
                     (lm_m as u32, 1, 1),
@@ -759,27 +866,31 @@ impl MgxEngine {
                 )?;
             } else {
                 // Exact FRAC_Q4_G256 2-stage cp.async BN=64 fused Top-4/CTA (ZERO 6.5MB logit HBM write!)
-                rs.gpu.launch(
-                    rs.k.lm_head_fq4_i8_mma_bn64_topk,
-                    (Q2_SCREEN_CTAS as u32, 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(rs.w.lm_head.qw.ptr),
-                        Arg::P(rs.w.lm_head.sc_off.ptr),
-                        Arg::P(rs.s.xq.ptr),
-                        Arg::P(rs.s.x_scale.ptr),
-                        Arg::P(rs.s.x_gsum.ptr),
-                        Arg::P(rs.s.tk_part_val.ptr),
-                        Arg::P(rs.s.tk_part_id.ptr),
-                        Arg::I(lm_m as i32),
-                        Arg::I(rs.w.lm_head.n as i32),
-                        Arg::I(rs.w.lm_head.k as i32),
-                        Arg::I(rs.w.vocab_offset as i32),
-                        Arg::F(cfg.output_multiplier),
-                        Arg::F(cfg.final_logit_softcapping),
-                    ],
-                )?;
+                // Supports both M=16 (1 call) and Wave-5D M=32 (2x16-token slices -> single topk64_stage2!)
+                for chunk_off in (0..lm_m).step_by(16) {
+                    let cm = (lm_m - chunk_off).min(16);
+                    rs.gpu.launch(
+                        rs.k.lm_head_fq4_i8_mma_bn64_topk,
+                        (Q2_SCREEN_CTAS as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(rs.w.lm_head.qw.ptr),
+                            Arg::P(rs.w.lm_head.sc_off_gm.ptr),
+                            Arg::P(rs.s.xq.ptr + (chunk_off * h) as u64),
+                            Arg::P(rs.s.x_scale.ptr + (chunk_off * 4) as u64),
+                            Arg::P(rs.s.x_gsum.ptr + (chunk_off * (h / 256) * 4) as u64),
+                            Arg::P(rs.s.tk_part_val.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
+                            Arg::P(rs.s.tk_part_id.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
+                            Arg::I(cm as i32),
+                            Arg::I(rs.w.lm_head.n as i32),
+                            Arg::I(rs.w.lm_head.k as i32),
+                            Arg::I(rs.w.vocab_offset as i32),
+                            Arg::F(cfg.output_multiplier),
+                            Arg::F(cfg.final_logit_softcapping),
+                        ],
+                    )?;
+                }
                 rs.gpu.launch(
                     rs.k.topk64_stage2,
                     (lm_m as u32, 1, 1),
@@ -821,7 +932,7 @@ impl MgxEngine {
         next_eps: f32,
         sync_slot: usize,
         flag_val: u32,
-        use_q8_wc: bool,
+        wc_mode: u8, // 1 = BF16 WC, 2 = Q8_0 WC, 4 = Q4_0 WC
         quant_last_only: bool,
     ) -> Result<()> {
         let (peer_bf16, peer_qs, peer_sc, peer_mode) = if let Some(ex) = ex {
@@ -843,7 +954,20 @@ impl MgxEngine {
                 )
             };
 
-            if use_q8_wc {
+            if wc_mode == 4 {
+                rs.gpu.launch(
+                    rs.k.tp2_publish_q4_wc,
+                    ((h as u32).div_ceil(256), m as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(rs.s.partial_h.ptr),
+                        Arg::P(my_buf),
+                        Arg::P(my_buf + SLOT_SC_OFFSET as u64),
+                        Arg::I(h as i32),
+                    ],
+                )?;
+            } else if wc_mode == 2 {
                 rs.gpu.launch(
                     rs.k.tp2_publish_q8_wc,
                     ((h as u32).div_ceil(256), m as u32, 1),
@@ -869,7 +993,9 @@ impl MgxEngine {
             }
             rs.gpu.write_value(my_flag, flag_val)?;
             rs.gpu.wait_value(peer_flag, flag_val)?;
-            if use_q8_wc {
+            if wc_mode == 4 {
+                (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 4i32)
+            } else if wc_mode == 2 {
                 (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 2i32)
             } else {
                 (peer_buf, 0u64, 0u64, 1i32)
@@ -904,8 +1030,11 @@ impl MgxEngine {
     }
 
     fn choose_splits(seq_len: usize, m: usize) -> usize {
-        if m > 16 {
+        if m > 32 {
             return 1;
+        }
+        if m == 32 {
+            return if seq_len < 1024 { 1 } else { 4 };
         }
         if m == 16 {
             return if seq_len < 512 { 1 } else { 4 };
@@ -922,17 +1051,26 @@ impl MgxEngine {
     }
 
     /// Forward a slice of tokens starting at `self.pos`, advancing `self.pos += tokens.len()`.
-    /// Returns top-64 `(token_id, logit)` pairs for the last token (or all tokens if `tokens.len() <= 16`).
+    /// Returns top-64 `(token_id, logit)` pairs for the last token (or all tokens if `tokens.len() <= 32`).
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<Vec<(u32, f32)>>> {
         assert!(!tokens.is_empty());
+        let max_chunk = if self.dflash.is_none()
+            && self.ranks.len() == 2
+            && !self.ranks[0].w.pp_peer.is_empty()
+            && tokens.len() >= 128
+        {
+            crate::handoff::MAX_EXCHANGE_TOKENS
+        } else {
+            MAX_CHUNK_M
+        };
         let mut out = Vec::new();
         let mut off = 0usize;
         while off < tokens.len() {
-            let chunk = &tokens[off..(off + MAX_CHUNK_M).min(tokens.len())];
+            let chunk = &tokens[off..(off + max_chunk).min(tokens.len())];
             let is_last_chunk = off + chunk.len() == tokens.len();
             let chunk_start = self.pos;
             let res = self.forward_chunk(chunk, is_last_chunk)?;
-            // If DFlash-2 is attached and this is a prefill (not a 16-token verify block
+            // If DFlash-2 is attached and this is a prefill (not a 16/32-token verify block
             // where caller commits only accepted tokens), commit all tokens' taps immediately!
             if self.dflash.is_some() && !is_last_chunk {
                 self.commit_dflash_context(chunk.len(), chunk_start)?;
@@ -1029,6 +1167,13 @@ impl MgxEngine {
             uniforms,
             self.use_graphs,
         )
+    }
+
+    /// Wave-5D: Verify a 32-token linear speculative burst (`tokens[0] = anchor`, `tokens[1..32] = 31 draft tokens`)
+    /// inside a dedicated `M=32` Dual-GPU CUDA Graph using `BM=32, BN=64` single-weight-read Tensor Core GEMMs
+    /// + overlapped GPU0 side-stream DFlash-2 context commit!
+    pub fn forward_linear32(&mut self, tokens: &[u32; 32]) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.forward_chunk_impl(tokens, true, false)
     }
 
     /// Verify a 16-node speculative draft tree (`tokens[0] = anchor`, `tokens[1..16]` in topological
@@ -1137,6 +1282,774 @@ impl MgxEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_pp_layer(
+        rs: &RankState,
+        cfg: &MuseGlimmerConfig,
+        l: usize,
+        peer_idx: usize,
+        own_swa_idx: usize,
+        own_glob_idx: usize,
+        peer_swa_idx: usize,
+        peer_glob_idx: usize,
+        h_ptr: u64,
+        pos_ptr: u64,
+        mb_len: usize,
+        next_norm_ptr: u64,
+        quant_last_only: bool,
+    ) -> Result<()> {
+        let h = cfg.hidden_size;
+        let tp = rs.w.tp_size;
+        let n_q = cfg.num_attention_heads / tp;
+        let n_kv = cfg.num_key_value_heads / tp;
+        let i_loc = cfg.intermediate_size / tp;
+        let scale = cfg.attn_scale();
+        let swa = cfg.sliding_window;
+        let lw = &rs.w.layers[l];
+        let pw = &rs.w.pp_peer[peer_idx];
+        let peer_kv = rs.pp_peer_kv.as_ref().unwrap();
+        let is_sliding = cfg.is_sliding(l);
+        let theta = cfg.rope_theta(l);
+
+        let run_attn_half = |qkvg_w: &Fq4Matrix,
+                             o_w: &Fq4Matrix,
+                             kv_ref: &RankKv,
+                             swa_i: usize,
+                             glob_i: usize,
+                             out_h_ptr: u64|
+         -> Result<()> {
+            Self::launch_fq4_linear_from(rs, qkvg_w, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, rs.s.qkvg.ptr, mb_len)?;
+            let (kc, vc, ks, vs) = if is_sliding {
+                (kv_ref.swa_k[swa_i].ptr, kv_ref.swa_v[swa_i].ptr, 0u64, 0u64)
+            } else {
+                (kv_ref.glob_k[glob_i].ptr, kv_ref.glob_v[glob_i].ptr, kv_ref.glob_ks[glob_i].ptr, kv_ref.glob_vs[glob_i].ptr)
+            };
+            rs.gpu.launch(
+                rs.k.qk_norm_rope_kv_write,
+                ((n_q + n_kv) as u32, mb_len as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(rs.s.qkvg.ptr),
+                    Arg::P(rs.s.q_rot.ptr),
+                    Arg::P(kc),
+                    Arg::P(vc),
+                    Arg::P(ks),
+                    Arg::P(vs),
+                    Arg::P(pos_ptr),
+                    Arg::P(0),
+                    Arg::I(n_q as i32),
+                    Arg::I(n_kv as i32),
+                    Arg::I(SWA_RING_CAP as i32),
+                    Arg::I(is_sliding as i32),
+                    Arg::F(theta),
+                    Arg::F(cfg.rms_norm_eps),
+                ],
+            )?;
+            if mb_len >= 32 {
+                rs.gpu.launch(
+                    rs.k.attn_gqa16_tc_prefill2,
+                    (n_kv as u32, (mb_len as u32).div_ceil(2), 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(rs.s.q_rot.ptr),
+                        Arg::P(kc),
+                        Arg::P(vc),
+                        Arg::P(ks),
+                        Arg::P(vs),
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(pos_ptr),
+                        Arg::I(mb_len as i32),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::I(swa as i32),
+                        Arg::I(is_sliding as i32),
+                        Arg::F(scale),
+                    ],
+                )?;
+            } else {
+                rs.gpu.launch(
+                    rs.k.attn_gqa16_tc_stage1,
+                    (n_kv as u32, mb_len as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(rs.s.q_rot.ptr),
+                        Arg::P(kc),
+                        Arg::P(vc),
+                        Arg::P(ks),
+                        Arg::P(vs),
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(pos_ptr),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::I(swa as i32),
+                        Arg::I(is_sliding as i32),
+                        Arg::F(scale),
+                    ],
+                )?;
+            }
+            rs.gpu.launch(
+                rs.k.attn_merge_gate_quant_i8_g256,
+                (mb_len as u32, 1, 1),
+                512,
+                0,
+                &[
+                    Arg::P(rs.s.part_o.ptr),
+                    Arg::P(rs.s.part_ml.ptr),
+                    Arg::P(rs.s.qkvg.ptr),
+                    Arg::P(rs.s.xq_sub.ptr),
+                    Arg::P(rs.s.x_scale_sub.ptr),
+                    Arg::P(rs.s.x_gsum_sub.ptr),
+                    Arg::I(n_q as i32),
+                    Arg::I(n_kv as i32),
+                    Arg::I(1),
+                ],
+            )?;
+            Self::launch_fq4_linear_from(rs, o_w, rs.s.xq_sub.ptr, rs.s.x_scale_sub.ptr, rs.s.x_gsum_sub.ptr, out_h_ptr, mb_len)
+        };
+
+        // Attention half A (own KV) + half B (peer KV) -> local VRAM BF16 fused PostAttnNorm + Res + PreFFNNorm!
+        run_attn_half(&lw.qkvg, &lw.o_proj, &rs.kv, own_swa_idx, own_glob_idx, rs.s.partial_h.ptr)?;
+        run_attn_half(&pw.qkvg, &pw.o_proj, peer_kv, peer_swa_idx, peer_glob_idx, rs.s.partial_peer.ptr)?;
+        rs.gpu.launch(
+            rs.k.tp2_reduce_postnorm_res_fused,
+            (mb_len as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(h_ptr),
+                Arg::P(rs.s.partial_h.ptr),
+                Arg::P(rs.s.partial_peer.ptr),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(lw.post_attn_norm.ptr),
+                Arg::P(lw.pre_ffn_norm.ptr),
+                Arg::P(rs.s.xq.ptr),
+                Arg::P(rs.s.x_scale.ptr),
+                Arg::P(rs.s.x_gsum.ptr),
+                Arg::I(h as i32),
+                Arg::F(cfg.post_norm_eps),
+                Arg::F(cfg.rms_norm_eps),
+                Arg::I(3),
+                Arg::I(0),
+            ],
+        )?;
+
+        // MLP half A + half B -> local VRAM BF16 fused PostFFNNorm + Res + Next InputNorm!
+        Self::launch_fq4_linear_from(rs, &lw.mlp_gu, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, rs.s.mlp_gu.ptr, mb_len)?;
+        rs.gpu.launch(
+            rs.k.swiglu_quant_i8_g256,
+            (mb_len as u32, 1, 1),
+            512,
+            0,
+            &[
+                Arg::P(rs.s.mlp_gu.ptr),
+                Arg::P(rs.s.xq_sub.ptr),
+                Arg::P(rs.s.x_scale_sub.ptr),
+                Arg::P(rs.s.x_gsum_sub.ptr),
+                Arg::I(i_loc as i32),
+            ],
+        )?;
+        Self::launch_fq4_linear_from(rs, &lw.mlp_dn, rs.s.xq_sub.ptr, rs.s.x_scale_sub.ptr, rs.s.x_gsum_sub.ptr, rs.s.partial_h.ptr, mb_len)?;
+
+        Self::launch_fq4_linear_from(rs, &pw.mlp_gu, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, rs.s.mlp_gu.ptr, mb_len)?;
+        rs.gpu.launch(
+            rs.k.swiglu_quant_i8_g256,
+            (mb_len as u32, 1, 1),
+            512,
+            0,
+            &[
+                Arg::P(rs.s.mlp_gu.ptr),
+                Arg::P(rs.s.xq_sub.ptr),
+                Arg::P(rs.s.x_scale_sub.ptr),
+                Arg::P(rs.s.x_gsum_sub.ptr),
+                Arg::I(i_loc as i32),
+            ],
+        )?;
+        Self::launch_fq4_linear_from(rs, &pw.mlp_dn, rs.s.xq_sub.ptr, rs.s.x_scale_sub.ptr, rs.s.x_gsum_sub.ptr, rs.s.partial_peer.ptr, mb_len)?;
+
+        rs.gpu.launch(
+            rs.k.tp2_reduce_postnorm_res_fused,
+            (mb_len as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(h_ptr),
+                Arg::P(rs.s.partial_h.ptr),
+                Arg::P(rs.s.partial_peer.ptr),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(lw.post_ffn_norm.ptr),
+                Arg::P(next_norm_ptr),
+                Arg::P(rs.s.xq.ptr),
+                Arg::P(rs.s.x_scale.ptr),
+                Arg::P(rs.s.x_gsum.ptr),
+                Arg::I(h as i32),
+                Arg::F(cfg.post_norm_eps),
+                Arg::F(cfg.rms_norm_eps),
+                Arg::I(3),
+                Arg::I(if quant_last_only { 1 } else { 0 }),
+            ],
+        )
+    }
+
+    /// Bidirectional DMA KV sync between GPU0 and GPU1 for PP=2 prefill!
+    /// If `peer_to_main == true`:
+    ///   - GPU0 `pp_peer_kv` (layers `0..split`, kv_head=1) -> GPU1 `kv` (layers `0..split`)
+    ///   - GPU1 `pp_peer_kv` (layers `split..L`, kv_head=0) -> GPU0 `kv` (layers `split..L`)
+    /// If `peer_to_main == false` (continuation prefill `pos > 0` warm-up):
+    ///   - GPU1 `kv` (layers `0..split`) -> GPU0 `pp_peer_kv` (layers `0..split`)
+    ///   - GPU0 `kv` (layers `split..L`) -> GPU1 `pp_peer_kv` (layers `split..L`)
+    fn sync_pp_kv_bidir(&mut self, pos_start: usize, count: usize, peer_to_main: bool) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let split = self.ranks[0].w.pp_split;
+        let n_layers = self.cfg.num_hidden_layers;
+        let n_kv = self.cfg.num_key_value_heads / 2;
+        let hd = self.cfg.head_dim;
+        let swa_row_b = n_kv * hd * 2;
+        let glob_row_b = n_kv * hd;
+        let sc_row_b = n_kv * 2;
+        let host_base = self.host_pp_kv.as_ref().unwrap().host_ptr();
+        let half_cap = 16 * 1024 * 1024usize;
+
+        // Process in slices of <= 512 tokens so each direction fits in <= 6 MB (well under 16 MB)!
+        let mut off = 0usize;
+        while off < count {
+            let cur_pos = pos_start + off;
+            let cur_cnt = (count - off).min(512);
+            let copy_dir = |src_rank: usize, dst_rank: usize, l0: usize, l1: usize, h_off: usize, do_d2h: bool| -> Result<()> {
+                let mut swa_full = 0usize;
+                let mut glob_full = 0usize;
+                for l in 0..l0 {
+                    if self.cfg.is_sliding(l) { swa_full += 1; } else { glob_full += 1; }
+                }
+                let mut swa_sub = 0usize;
+                let mut glob_sub = 0usize;
+                let mut ptr_off = h_off;
+
+                let rs = if do_d2h { &self.ranks[src_rank] } else { &self.ranks[dst_rank] };
+                let use_subset = if do_d2h { peer_to_main } else { !peer_to_main };
+                let kv = if use_subset { rs.pp_peer_kv.as_ref().unwrap() } else { &rs.kv };
+
+                for l in l0..l1 {
+                    if self.cfg.is_sliding(l) {
+                        let idx = if use_subset { swa_sub } else { swa_full };
+                        swa_sub += 1;
+                        swa_full += 1;
+                        let r0 = cur_pos % SWA_RING_CAP;
+                        let len1 = cur_cnt.min(SWA_RING_CAP - r0);
+                        let len2 = cur_cnt - len1;
+                        for buf in [&kv.swa_k[idx], &kv.swa_v[idx]] {
+                            let b1 = len1 * swa_row_b;
+                            let p1 = unsafe { host_base.add(ptr_off) };
+                            if do_d2h {
+                                rs.gpu.dtoh_ptr(p1, buf.ptr + (r0 * swa_row_b) as u64, b1)?;
+                            } else {
+                                rs.gpu.htod_ptr(buf.ptr + (r0 * swa_row_b) as u64, p1, b1)?;
+                            }
+                            ptr_off += b1;
+                            if len2 > 0 {
+                                let b2 = len2 * swa_row_b;
+                                let p2 = unsafe { host_base.add(ptr_off) };
+                                if do_d2h {
+                                    rs.gpu.dtoh_ptr(p2, buf.ptr, b2)?;
+                                } else {
+                                    rs.gpu.htod_ptr(buf.ptr, p2, b2)?;
+                                }
+                                ptr_off += b2;
+                            }
+                        }
+                    } else {
+                        let idx = if use_subset { glob_sub } else { glob_full };
+                        glob_sub += 1;
+                        glob_full += 1;
+                        let bk = cur_cnt * glob_row_b;
+                        let bs = cur_cnt * sc_row_b;
+                        for (buf, rb, bytes) in [
+                            (&kv.glob_k[idx], glob_row_b, bk),
+                            (&kv.glob_v[idx], glob_row_b, bk),
+                            (&kv.glob_ks[idx], sc_row_b, bs),
+                            (&kv.glob_vs[idx], sc_row_b, bs),
+                        ] {
+                            let p = unsafe { host_base.add(ptr_off) };
+                            if do_d2h {
+                                rs.gpu.dtoh_ptr(p, buf.ptr + (cur_pos * rb) as u64, bytes)?;
+                            } else {
+                                rs.gpu.htod_ptr(buf.ptr + (cur_pos * rb) as u64, p, bytes)?;
+                            }
+                            ptr_off += bytes;
+                        }
+                    }
+                }
+                debug_assert!(ptr_off - h_off <= half_cap);
+                Ok(())
+            };
+
+            if peer_to_main {
+                // D2H concurrently: GPU0 (0..split) -> host[0..], GPU1 (split..L) -> host[half_cap..]
+                copy_dir(0, 1, 0, split, 0, true)?;
+                copy_dir(1, 0, split, n_layers, half_cap, true)?;
+                self.ranks[0].gpu.sync()?;
+                self.ranks[1].gpu.sync()?;
+                // H2D concurrently: host[0..] -> GPU1 (0..split), host[half_cap..] -> GPU0 (split..L)
+                copy_dir(0, 1, 0, split, 0, false)?;
+                copy_dir(1, 0, split, n_layers, half_cap, false)?;
+            } else {
+                // Continuation warm-up: GPU1 (0..split) -> GPU0 peer, GPU0 (split..L) -> GPU1 peer
+                copy_dir(1, 0, 0, split, 0, true)?;
+                copy_dir(0, 1, split, n_layers, half_cap, true)?;
+                self.ranks[0].gpu.sync()?;
+                self.ranks[1].gpu.sync()?;
+                copy_dir(1, 0, 0, split, 0, false)?;
+                copy_dir(0, 1, split, n_layers, half_cap, false)?;
+            }
+            self.ranks[0].gpu.sync()?;
+            self.ranks[1].gpu.sync()?;
+            off += cur_cnt;
+        }
+        Ok(())
+    }
+
+    /// Wave-5B Hybrid Dual-Resident Micro-Batched PP=2 Prefill!
+    /// Pipelines `PP_MB = 64` (or `MGX_PP2_MB`) micro-batches across GPU0 (full layers 0..25)
+    /// and GPU1 (full layers 26..51) with ZERO TP=2 all-reduces, then syncs the 1-KV-head
+    /// shadow slices via DMA (~3-4 ms for 512 tokens) so subsequent TP=2 decode/verify is 100% seamless!
+    fn forward_pp2_prefill(
+        &mut self,
+        tokens: &[u32],
+        compute_logits: bool,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let m = tokens.len();
+        let h = self.cfg.hidden_size;
+        let start_pos = self.pos;
+        let split = self.ranks[0].w.pp_split;
+        let n_layers = self.cfg.num_hidden_layers;
+        let capture_taps = self.dflash.is_some();
+
+        // If continuing from an existing prefix (`pos > 0`), bring shadow peer KVs up to date!
+        if start_pos > 0 {
+            self.sync_pp_kv_bidir(0, start_pos, false)?;
+        }
+
+        // Gather token embeddings on CPU once into pinned staging buffer
+        {
+            let dst: &mut [u16] = self.host_emb_stage.as_mut_slice();
+            self.embed.gather_into(tokens, &mut dst[..m * h]);
+        }
+        let host_emb_base = self.host_emb_stage.host_ptr();
+
+        let pp_mb: usize = std::env::var("MGX_PP2_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v == 64 || v == 128 || v == 256)
+            .unwrap_or(128);
+        let n_mb = m.div_ceil(pp_mb);
+        assert!(n_mb <= 32);
+        let mut pos_arr = [0i32; 32];
+        for mb in 0..n_mb {
+            pos_arr[mb] = (start_pos + mb * pp_mb) as i32;
+        }
+        for rs in &self.ranks {
+            rs.gpu.htod_async(rs.s.pos_dev_arr.ptr, &pos_arr[..n_mb])?;
+        }
+
+        let flag_val = self.exchange.as_mut().unwrap().next_epoch();
+        let cfg = &self.cfg;
+        let ex = self.exchange.as_ref().unwrap();
+
+        // Precompute SWA / Global base offsets for rank 1 (layers split..n_layers)
+        let n_swa_lo = (0..split).filter(|&l| cfg.is_sliding(l)).count();
+        let n_glob_lo = split - n_swa_lo;
+
+        let (r0, r1) = self.ranks.split_at_mut(1);
+        let rs0 = &mut r0[0];
+        let rs1 = &mut r1[0];
+
+        std::thread::scope(|s| -> Result<()> {
+            let h1 = s.spawn(move || -> Result<()> {
+                rs1.gpu.force_bind();
+                for mb in 0..n_mb {
+                    let mb_off = mb * pp_mb;
+                    let mb_len = (m - mb_off).min(pp_mb);
+                    let is_last_mb = mb + 1 == n_mb;
+                    let pos_ptr = rs1.s.pos_dev_arr.ptr + (mb * 4) as u64;
+                    let host_mb_ptr = ex.buf_g0_to_g1(0) + (mb_off * h * 2) as u64;
+
+                    // Wait for GPU0 to publish micro-batch `mb` after Layer 25, then pull + Layer 26 input_norm + quant!
+                    rs1.gpu.wait_value(ex.flag_g0_to_g1(SYNC_SLOT_PP_MB0 + mb), flag_val)?;
+                    rs1.gpu.launch(
+                        rs1.k.tp2_pull_bf16_rmsnorm_quant,
+                        (mb_len as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(host_mb_ptr),
+                            Arg::P(rs1.s.h.ptr),
+                            Arg::P(rs1.w.layers[split].input_norm.ptr),
+                            Arg::P(rs1.s.xq.ptr),
+                            Arg::P(rs1.s.x_scale.ptr),
+                            Arg::P(rs1.s.x_gsum.ptr),
+                            Arg::I(h as i32),
+                            Arg::F(cfg.rms_norm_eps),
+                        ],
+                    )?;
+
+                    let mut own_swa = n_swa_lo;
+                    let mut own_glob = n_glob_lo;
+                    let mut peer_swa = 0usize;
+                    let mut peer_glob = 0usize;
+                    for l in split..n_layers {
+                        if capture_taps {
+                            if let Some(tap_idx) = DFLASH_TAPS.iter().position(|&tl| tl == l) {
+                                let slot2 = tap_idx - 3; // layers 37 -> 0, 49 -> 1
+                                let tap_dst = rs1.s.tap_buf2.ptr + (mb_off * 2 * h * 2) as u64;
+                                rs1.gpu.launch(
+                                    rs1.k.capture_tap_compact2_bf16,
+                                    (((h / 8) as u32).div_ceil(256), mb_len as u32, 1),
+                                    256,
+                                    0,
+                                    &[
+                                        Arg::P(rs1.s.h.ptr),
+                                        Arg::P(tap_dst),
+                                        Arg::I(h as i32),
+                                        Arg::I(slot2 as i32),
+                                    ],
+                                )?;
+                            }
+                        }
+                        let is_last_layer = l + 1 == n_layers;
+                        let (next_norm, quant_last_only) = if !is_last_layer {
+                            (rs1.w.layers[l + 1].input_norm.ptr, false)
+                        } else if is_last_mb && compute_logits {
+                            (rs1.w.final_norm.ptr, true)
+                        } else {
+                            (0u64, false)
+                        };
+                        Self::enqueue_pp_layer(
+                            rs1,
+                            cfg,
+                            l,
+                            l - split,
+                            own_swa,
+                            own_glob,
+                            peer_swa,
+                            peer_glob,
+                            rs1.s.h.ptr,
+                            pos_ptr,
+                            mb_len,
+                            next_norm,
+                            quant_last_only,
+                        )?;
+                        if cfg.is_sliding(l) {
+                            own_swa += 1;
+                            peer_swa += 1;
+                        } else {
+                            own_glob += 1;
+                            peer_glob += 1;
+                        }
+                    }
+                }
+
+                // Final 1-token lm_head shard 1 on GPU1 + publish xq[0] to GPU0!
+                if compute_logits {
+                    let n_vec = (h / 16) as u32;
+                    rs1.gpu.launch(
+                        rs1.k.tp2_publish_df_xq_wc,
+                        (n_vec.div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(rs1.s.xq.ptr),
+                            Arg::P(rs1.s.x_scale.ptr),
+                            Arg::P(rs1.s.x_gsum.ptr),
+                            Arg::P(ex.df_xq_g0_to_g1()),
+                            Arg::P(ex.df_xsc_g0_to_g1()),
+                            Arg::P(ex.df_xgs_g0_to_g1()),
+                            Arg::I(1),
+                            Arg::I(h as i32),
+                        ],
+                    )?;
+                    rs1.gpu.write_value(ex.flag_g1_to_g0(SYNC_SLOT_PP_FINAL_XQ), flag_val)?;
+
+                    rs1.gpu.launch(
+                        rs1.k.lm_head_fq4_i8_f32,
+                        ((rs1.w.lm_head.n as u32).div_ceil(8), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(rs1.w.lm_head.qw.ptr),
+                            Arg::P(rs1.w.lm_head.sc_off.ptr),
+                            Arg::P(rs1.s.xq.ptr),
+                            Arg::P(rs1.s.x_scale.ptr),
+                            Arg::P(rs1.s.x_gsum.ptr),
+                            Arg::P(rs1.s.logits.ptr),
+                            Arg::I(rs1.w.lm_head.n as i32),
+                            Arg::I(rs1.w.lm_head.k as i32),
+                            Arg::F(cfg.output_multiplier),
+                            Arg::F(cfg.final_logit_softcapping),
+                        ],
+                    )?;
+                    rs1.gpu.launch(
+                        rs1.k.topk64_stage1,
+                        (64, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(rs1.s.logits.ptr),
+                            Arg::P(rs1.s.tk_part_val.ptr),
+                            Arg::P(rs1.s.tk_part_id.ptr),
+                            Arg::I(rs1.w.lm_head.n as i32),
+                            Arg::I(rs1.w.vocab_offset as i32),
+                        ],
+                    )?;
+                    rs1.gpu.launch(
+                        rs1.k.topk64_stage2,
+                        (1, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(rs1.s.tk_part_val.ptr),
+                            Arg::P(rs1.s.tk_part_id.ptr),
+                            Arg::P(ex.topk_val_g1()),
+                            Arg::P(ex.topk_id_g1()),
+                            Arg::I(64 * 16),
+                            Arg::I(TOPK_EXCHANGE as i32),
+                        ],
+                    )?;
+                    rs1.gpu.write_value(ex.flag_g1_to_g0(SYNC_SLOT_LM_HEAD), flag_val)?;
+                }
+                Ok(())
+            });
+
+            // GPU0 stream: run all micro-batches `0..n_mb` through full layers `0..split`!
+            rs0.gpu.force_bind();
+            for mb in 0..n_mb {
+                let mb_off = mb * pp_mb;
+                let mb_len = (m - mb_off).min(pp_mb);
+                let h_ptr = rs0.s.h.ptr;
+                let pos_ptr = rs0.s.pos_dev_arr.ptr + (mb * 4) as u64;
+                let host_mb_ptr = ex.buf_g0_to_g1(0) + (mb_off * h * 2) as u64;
+                let emb_src = unsafe { host_emb_base.add(mb_off * h * 2) };
+                rs0.gpu.htod_ptr(h_ptr, emb_src, mb_len * h * 2)?;
+
+                rs0.gpu.launch(
+                    rs0.k.embed_norm_bf16,
+                    (mb_len as u32, 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(h_ptr), Arg::I(h as i32), Arg::F(cfg.rms_norm_eps)],
+                )?;
+                rs0.gpu.launch(
+                    rs0.k.rmsnorm_quant_i8_g256,
+                    (mb_len as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(h_ptr),
+                        Arg::P(rs0.w.layers[0].input_norm.ptr),
+                        Arg::P(rs0.s.xq.ptr),
+                        Arg::P(rs0.s.x_scale.ptr),
+                        Arg::P(rs0.s.x_gsum.ptr),
+                        Arg::I(h as i32),
+                        Arg::F(cfg.rms_norm_eps),
+                    ],
+                )?;
+
+                let mut swa_i = 0usize;
+                let mut glob_i = 0usize;
+                for l in 0..split {
+                    if capture_taps {
+                        if let Some(tap_idx) = DFLASH_TAPS.iter().position(|&tl| tl == l) {
+                            let tap_dst = rs0.s.tap_buf.ptr + (mb_off * 5 * h * 2) as u64;
+                            rs0.gpu.launch(
+                                rs0.k.capture_tap_bf16,
+                                (((h / 8) as u32).div_ceil(256), mb_len as u32, 1),
+                                256,
+                                0,
+                                &[
+                                    Arg::P(h_ptr),
+                                    Arg::P(tap_dst),
+                                    Arg::I(h as i32),
+                                    Arg::I(tap_idx as i32),
+                                ],
+                            )?;
+                        }
+                    }
+                    let next_norm = if l + 1 < split {
+                        rs0.w.layers[l + 1].input_norm.ptr
+                    } else {
+                        0u64
+                    };
+                    Self::enqueue_pp_layer(
+                        rs0,
+                        cfg,
+                        l,
+                        l,
+                        swa_i,
+                        glob_i,
+                        swa_i,
+                        glob_i,
+                        h_ptr,
+                        pos_ptr,
+                        mb_len,
+                        next_norm,
+                        false,
+                    )?;
+                    if cfg.is_sliding(l) { swa_i += 1; } else { glob_i += 1; }
+                }
+
+                // Publish [mb_len, H] BF16 to mapped host memory & signal GPU1!
+                let n8 = ((mb_len * h) / 8) as u32;
+                rs0.gpu.launch(
+                    rs0.k.tp2_publish_bf16_wc,
+                    (n8.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(h_ptr), Arg::P(host_mb_ptr), Arg::I((mb_len * h) as i32)],
+                )?;
+                rs0.gpu.write_value(ex.flag_g0_to_g1(SYNC_SLOT_PP_MB0 + mb), flag_val)?;
+            }
+
+            if compute_logits {
+                rs0.gpu.wait_value(ex.flag_g1_to_g0(SYNC_SLOT_PP_FINAL_XQ), flag_val)?;
+                let n_vec = (h / 16) as u32;
+                rs0.gpu.launch(
+                    rs0.k.tp2_pull_df_xq_to_vram,
+                    (n_vec.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(ex.df_xq_g0_to_g1()),
+                        Arg::P(ex.df_xsc_g0_to_g1()),
+                        Arg::P(ex.df_xgs_g0_to_g1()),
+                        Arg::P(rs0.s.xq.ptr),
+                        Arg::P(rs0.s.x_scale.ptr),
+                        Arg::P(rs0.s.x_gsum.ptr),
+                        Arg::I(1),
+                        Arg::I(h as i32),
+                    ],
+                )?;
+                rs0.gpu.launch(
+                    rs0.k.lm_head_fq4_i8_f32,
+                    ((rs0.w.lm_head.n as u32).div_ceil(8), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(rs0.w.lm_head.qw.ptr),
+                        Arg::P(rs0.w.lm_head.sc_off.ptr),
+                        Arg::P(rs0.s.xq.ptr),
+                        Arg::P(rs0.s.x_scale.ptr),
+                        Arg::P(rs0.s.x_gsum.ptr),
+                        Arg::P(rs0.s.logits.ptr),
+                        Arg::I(rs0.w.lm_head.n as i32),
+                        Arg::I(rs0.w.lm_head.k as i32),
+                        Arg::F(cfg.output_multiplier),
+                        Arg::F(cfg.final_logit_softcapping),
+                    ],
+                )?;
+                rs0.gpu.launch(
+                    rs0.k.topk64_stage1,
+                    (64, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(rs0.s.logits.ptr),
+                        Arg::P(rs0.s.tk_part_val.ptr),
+                        Arg::P(rs0.s.tk_part_id.ptr),
+                        Arg::I(rs0.w.lm_head.n as i32),
+                        Arg::I(rs0.w.vocab_offset as i32),
+                    ],
+                )?;
+                rs0.gpu.launch(
+                    rs0.k.topk64_stage2,
+                    (1, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(rs0.s.tk_part_val.ptr),
+                        Arg::P(rs0.s.tk_part_id.ptr),
+                        Arg::P(rs0.s.tk_val.ptr),
+                        Arg::P(rs0.s.tk_id.ptr),
+                        Arg::I(64 * 16),
+                        Arg::I(TOPK_EXCHANGE as i32),
+                    ],
+                )?;
+                rs0.gpu.wait_value(ex.flag_g1_to_g0(SYNC_SLOT_LM_HEAD), flag_val)?;
+            }
+
+            h1.join().unwrap()?;
+            Ok(())
+        })?;
+
+        self.ranks[0].gpu.sync()?;
+        self.ranks[1].gpu.sync()?;
+
+        // Sync the newly written complement KV heads (`~6 MB/dir` for 512 tok -> ~3 ms DMA!)
+        self.sync_pp_kv_bidir(start_pos, m, true)?;
+
+        // If DFlash-2 is attached, copy GPU1's compact taps 37 & 49 (`[m, 2, H]` <= 13.6 MB) to GPU0!
+        if capture_taps {
+            let tap_bytes = m * 2 * h * 2;
+            let host_p = self.host_pp_kv.as_ref().unwrap().host_ptr();
+            self.ranks[1].gpu.dtoh_ptr(host_p, self.ranks[1].s.tap_buf2.ptr, tap_bytes)?;
+            self.ranks[1].gpu.sync()?;
+            self.ranks[0].gpu.htod_ptr(self.ranks[0].s.tap_buf2.ptr, host_p, tap_bytes)?;
+            self.ranks[0].gpu.launch(
+                self.ranks[0].k.scatter_taps_34_bf16,
+                (((h / 8) as u32).div_ceil(256), m as u32, 2),
+                256,
+                0,
+                &[
+                    Arg::P(self.ranks[0].s.tap_buf2.ptr),
+                    Arg::P(self.ranks[0].s.tap_buf.ptr),
+                    Arg::I(h as i32),
+                ],
+            )?;
+            self.ranks[0].gpu.sync()?;
+        }
+
+        self.pos += m;
+        self.spec_committed_block_start = None;
+
+        if !compute_logits {
+            return Ok(Vec::new());
+        }
+
+        let g0_val: Vec<f32> = self.ranks[0].gpu.download(self.ranks[0].s.tk_val.ptr, TOPK_EXCHANGE)?;
+        let g0_id: Vec<i32> = self.ranks[0].gpu.download(self.ranks[0].s.tk_id.ptr, TOPK_EXCHANGE)?;
+        let ex = self.exchange.as_ref().unwrap();
+        let g1_val: &[f32] = unsafe {
+            std::slice::from_raw_parts(
+                ex.flags_buf.host_ptr().add(crate::handoff::OFF_TOPK_VAL_G1) as *const f32,
+                TOPK_EXCHANGE,
+            )
+        };
+        let g1_id: &[i32] = unsafe {
+            std::slice::from_raw_parts(
+                ex.flags_buf.host_ptr().add(crate::handoff::OFF_TOPK_ID_G1) as *const i32,
+                TOPK_EXCHANGE,
+            )
+        };
+        let mut merged = Vec::with_capacity(TOPK_EXCHANGE * 2);
+        for k in 0..TOPK_EXCHANGE {
+            if g0_id[k] >= 0 { merged.push((g0_id[k] as u32, g0_val[k])); }
+            if g1_id[k] >= 0 { merged.push((g1_id[k] as u32, g1_val[k])); }
+        }
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        merged.truncate(TOPK_EXCHANGE);
+        Ok(vec![merged])
+    }
+
     fn forward_chunk(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<Vec<(u32, f32)>>> {
         self.forward_chunk_impl(tokens, compute_logits, false)
     }
@@ -1154,6 +2067,17 @@ impl MgxEngine {
             bail!("context overflow: {} + {} > {}", start_pos, m, self.max_ctx);
         }
 
+        // Wave-5B Hybrid Dual-Resident Micro-Batched PP=2 Prefill!
+        // Eliminates 104 Q8 TP=2 PCIe all-reduces (753 MB -> ~19 MB total over 1 pipeline hop + DMA KV sync!)
+        if self.ranks.len() == 2
+            && !self.ranks[0].w.pp_peer.is_empty()
+            && !tree_mode
+            && m >= 128
+            && (start_pos == 0 || m >= 256)
+        {
+            return self.forward_pp2_prefill(tokens, compute_logits);
+        }
+
         {
             let dst: &mut [u16] = self.host_emb_stage.as_mut_slice();
             self.embed.gather_into(tokens, &mut dst[..m * h]);
@@ -1167,9 +2091,9 @@ impl MgxEngine {
         }
 
         let n_splits = Self::choose_splits(start_pos + m, m);
-        let can_graph = self.use_graphs && compute_logits && (m == 1 || m == 16);
+        let can_graph = self.use_graphs && compute_logits && (m == 1 || m == 16 || m == 32);
         let capture_taps = self.dflash.is_some();
-        let did_spec_commit = capture_taps && m == 16;
+        let did_spec_commit = capture_taps && (m == 16 || m == 32);
 
         if can_graph {
             let key = (m, n_splits, tree_mode);
@@ -1228,7 +2152,7 @@ impl MgxEngine {
             return Ok(Vec::new());
         }
 
-        let lm_m = if m <= 16 { m } else { 1 };
+        let lm_m = if m <= 32 { m } else { 1 };
         let g0_val: Vec<f32> = self.ranks[0].gpu.download(self.ranks[0].s.tk_val.ptr, lm_m * TOPK_EXCHANGE)?;
         let g0_id: Vec<i32> = self.ranks[0].gpu.download(self.ranks[0].s.tk_id.ptr, lm_m * TOPK_EXCHANGE)?;
 
@@ -1308,7 +2232,12 @@ impl MgxEngine {
         let i_loc = cfg.intermediate_size / tp;
         let scale = cfg.attn_scale();
         let swa = cfg.sliding_window;
-        let use_q8_wc = m >= 4;
+        let tp2_q4_mode: u8 = std::env::var("MGX_TP2_Q4")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let attn_wc_mode: u8 = if m < 4 { 1 } else if tp2_q4_mode == 1 { 4 } else { 2 };
+        let mlp_wc_mode: u8 = if m < 4 { 1 } else if tp2_q4_mode == 1 || tp2_q4_mode == 2 { 4 } else { 2 };
 
         let run_r0 = |rs: &RankState, evs: &[crate::gpu::Event]| -> Result<()> {
             let mut ei = 0usize;
@@ -1377,7 +2306,7 @@ impl MgxEngine {
                 rec(&mut ei)?; // 4: o_proj
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_attn_norm.ptr, lw.pre_ffn_norm.ptr, m, h,
-                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, use_q8_wc, false,
+                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, attn_wc_mode, false,
                 )?;
                 rec(&mut ei)?; // 5: tp2_attn_fused
                 Self::launch_fq4_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
@@ -1392,15 +2321,15 @@ impl MgxEngine {
                 let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
                     (rs.w.layers[l + 1].input_norm.ptr, false)
                 } else {
-                    (rs.w.final_norm.ptr, m > 16)
+                    (rs.w.final_norm.ptr, m > 32)
                 };
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_ffn_norm.ptr, next_norm_ptr, m, h,
-                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2 + 1, flag_val, use_q8_wc, quant_last_only,
+                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2 + 1, flag_val, mlp_wc_mode, quant_last_only,
                 )?;
                 rec(&mut ei)?; // 9: tp2_mlp_fused
             }
-            let lm_m = if m <= 16 { m } else { 1 };
+            let lm_m = if m <= 32 { m } else { 1 };
             if let Some(q2) = &rs.w.q2_head {
                 rs.gpu.launch(rs.k.q2_prep_x_gsum32, (lm_m as u32, 1, 1), 256, 0, &[
                     Arg::P(rs.s.xq.ptr), Arg::P(rs.s.q2_gsum32.ptr), Arg::I(q2.k as i32),
@@ -1438,13 +2367,19 @@ impl MgxEngine {
                     Arg::I(64 * 16), Arg::I(TOPK_EXCHANGE as i32),
                 ])?;
             } else {
-                rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bn64_topk, (Q2_SCREEN_CTAS as u32, 1, 1), 128, 0, &[
-                    Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off.ptr), Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
-                    Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
-                    Arg::I(lm_m as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
-                    Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
-                ])?;
+                for chunk_off in (0..lm_m).step_by(16) {
+                    let cm = (lm_m - chunk_off).min(16);
+                    rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bn64_topk, (Q2_SCREEN_CTAS as u32, 1, 1), 128, 0, &[
+                        Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off_gm.ptr),
+                        Arg::P(rs.s.xq.ptr + (chunk_off * h) as u64),
+                        Arg::P(rs.s.x_scale.ptr + (chunk_off * 4) as u64),
+                        Arg::P(rs.s.x_gsum.ptr + (chunk_off * (h / 256) * 4) as u64),
+                        Arg::P(rs.s.tk_part_val.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
+                        Arg::P(rs.s.tk_part_id.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
+                        Arg::I(cm as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
+                        Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                    ])?;
+                }
                 rec(&mut ei)?;
                 rs.gpu.launch(rs.k.topk64_stage2, (lm_m as u32, 1, 1), 256, 0, &[
                     Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),

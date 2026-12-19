@@ -201,6 +201,7 @@ struct DFlashLayer {
     mlp_base: Buf,   // [2, 2, H] bf16
     mlp_kproj: Buf,  // [1664, H] bf16
     qkv_proj: Fq4Matrix,
+    kv_sc_off_gm: Buf, // [H/256, 2*KV] half2 group-major slice for context K/V commit!
     o_proj: Fq4Matrix,
     mlp_gu: Fq4Matrix,
     mlp_dn: Fq4Matrix,
@@ -254,7 +255,6 @@ pub struct DFlash2Engine {
     q2_gsum32: Buf,
     q2_cand_val: Buf,
     q2_cand_id: Buf,
-    logits_half: Buf, // fallback only when MGX_Q2_HEAD=0
     tk_part_v: Buf,
     tk_part_i: Buf,
     tk_v0: Buf,
@@ -273,7 +273,6 @@ pub struct DFlash2Engine {
     g1_q2_gsum32: Option<Buf>,
     g1_q2_cand_val: Option<Buf>,
     g1_q2_cand_id: Option<Buf>,
-    g1_logits_half: Option<Buf>,
     g1_tk_part_v: Option<Buf>,
     g1_tk_part_i: Option<Buf>,
     // Captured Dual-GPU CUDA Graphs for the full draft step!
@@ -298,7 +297,7 @@ impl DFlash2Engine {
         gpu1: Option<&Gpu>,
         embed: &HostEmbedTable,
         draft_mgx: &MgxFile,
-        tp_size: usize,
+        _tp_size: usize,
     ) -> Result<Self> {
         let cfg: DFlash2Config = serde_json::from_value(draft_mgx.header.config.clone())?;
         let h = cfg.hidden_size;
@@ -361,6 +360,15 @@ impl DFlash2Engine {
             so_qkv.extend_from_slice(&so_k);
             so_qkv.extend_from_slice(&so_v);
             let qkv_proj = upload_fq4(gpu0, &qw_qkv, &so_qkv, q_full + 2 * kv_full, h)?;
+            let n_grp_h = h / 256;
+            let kv_n = 2 * kv_full;
+            let mut kv_so_gm_host = vec![0u32; n_grp_h * kv_n];
+            for g in 0..n_grp_h {
+                for r in 0..kv_n {
+                    kv_so_gm_host[g * kv_n + r] = so_qkv[(q_full + r) * n_grp_h + g];
+                }
+            }
+            let kv_sc_off_gm = gpu0.upload(&kv_so_gm_host)?;
 
             let (qw_o, so_o) = repack_fq4_slice(draft_mgx, &format!("{lp}.self_attn.o_proj.weight"), 0, h, 0, q_full)?;
             let o_proj = upload_fq4(gpu0, &qw_o, &so_o, h, q_full)?;
@@ -399,6 +407,7 @@ impl DFlash2Engine {
                 mlp_base,
                 mlp_kproj,
                 qkv_proj,
+                kv_sc_off_gm,
                 o_proj,
                 mlp_gu,
                 mlp_dn,
@@ -409,10 +418,9 @@ impl DFlash2Engine {
 
         let n_q = cfg.num_attention_heads;
         let max_blk_k = h.max(i_full);
-        let logits_cols = if tp_size == 2 { cfg.vocab_size / 2 } else { cfg.vocab_size };
         let ng_conv = h / 16;
 
-        let (g1_xq, g1_x_scale, g1_x_gsum, g1_q2_gsum32, g1_q2_cand_val, g1_q2_cand_id, g1_logits_half, g1_tk_part_v, g1_tk_part_i) =
+        let (g1_xq, g1_x_scale, g1_x_gsum, g1_q2_gsum32, g1_q2_cand_val, g1_q2_cand_id, g1_tk_part_v, g1_tk_part_i) =
             if let Some(g1) = gpu1 {
                 g1.bind();
                 (
@@ -422,12 +430,11 @@ impl DFlash2Engine {
                     Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * (h / 32) * 4)?),
                     Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?),
                     Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?),
-                    Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * logits_cols * 4)?),
                     Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?),
                     Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?),
                 )
             } else {
-                (None, None, None, None, None, None, None, None, None)
+                (None, None, None, None, None, None, None, None)
             };
 
         gpu0.bind();
@@ -475,7 +482,6 @@ impl DFlash2Engine {
             q2_gsum32: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * (h / 32) * 4)?,
             q2_cand_val: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?,
             q2_cand_id: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?,
-            logits_half: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * logits_cols * 4)?,
             tk_part_v: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?,
             tk_part_i: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?,
             tk_v0: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
@@ -492,7 +498,6 @@ impl DFlash2Engine {
             g1_q2_gsum32,
             g1_q2_cand_val,
             g1_q2_cand_id,
-            g1_logits_half,
             g1_tk_part_v,
             g1_tk_part_i,
             draft_graph_g0: None,
@@ -514,7 +519,8 @@ impl DFlash2Engine {
         gpu: &Gpu,
         side: bool,
         qw_ptr: u64,
-        so_ptr: u64,
+        so_rm_ptr: u64,
+        so_gm_ptr: u64,
         xq_ptr: u64,
         xsc_ptr: u64,
         xgs_ptr: u64,
@@ -537,7 +543,7 @@ impl DFlash2Engine {
                 128,
                 &[
                     Arg::P(qw_ptr),
-                    Arg::P(so_ptr),
+                    Arg::P(so_rm_ptr),
                     Arg::P(xq_ptr),
                     Arg::P(xsc_ptr),
                     Arg::P(xgs_ptr),
@@ -546,19 +552,19 @@ impl DFlash2Engine {
                     Arg::I(k as i32),
                 ],
             )
-        } else if m <= 32 {
-            let (kern, bn) = if n >= 8192 {
-                (self.k.gemm_fq4_i8_mma_bn64, 64u32)
+        } else if m <= 16 {
+            let (kern, bn, blk) = if n >= 8192 {
+                (self.k.gemm_fq4_i8_mma_bn64, 64u32, 128u32)
             } else {
-                (self.k.gemm_fq4_i8_mma, 32u32)
+                (self.k.gemm_fq4_i8_mma, 32u32, 128u32)
             };
             do_launch(
                 kern,
                 ((n as u32).div_ceil(bn), (m as u32).div_ceil(16), 1),
-                128,
+                blk,
                 &[
                     Arg::P(qw_ptr),
-                    Arg::P(so_ptr),
+                    Arg::P(so_gm_ptr),
                     Arg::P(xq_ptr),
                     Arg::P(xsc_ptr),
                     Arg::P(xgs_ptr),
@@ -575,7 +581,7 @@ impl DFlash2Engine {
                 256,
                 &[
                     Arg::P(qw_ptr),
-                    Arg::P(so_ptr),
+                    Arg::P(so_gm_ptr),
                     Arg::P(xq_ptr),
                     Arg::P(xsc_ptr),
                     Arg::P(xgs_ptr),
@@ -592,7 +598,7 @@ impl DFlash2Engine {
                 128,
                 &[
                     Arg::P(qw_ptr),
-                    Arg::P(so_ptr),
+                    Arg::P(so_gm_ptr),
                     Arg::P(xq_ptr),
                     Arg::P(xsc_ptr),
                     Arg::P(xgs_ptr),
@@ -637,6 +643,7 @@ impl DFlash2Engine {
             true,
             self.fc.qw.ptr,
             self.fc.sc_off.ptr,
+            self.fc.sc_off_gm.ptr,
             self.ctx_xq.ptr,
             self.ctx_x_scale.ptr,
             self.ctx_x_gsum.ptr,
@@ -673,6 +680,7 @@ impl DFlash2Engine {
                 true,
                 dl.qkv_proj.qw.ptr + kv_qw_off,
                 dl.qkv_proj.sc_off.ptr + kv_so_off,
+                dl.kv_sc_off_gm.ptr,
                 self.ctx_xq.ptr,
                 self.ctx_x_scale.ptr,
                 self.ctx_x_gsum.ptr,
@@ -732,6 +740,7 @@ impl DFlash2Engine {
             false,
             self.fc.qw.ptr,
             self.fc.sc_off.ptr,
+            self.fc.sc_off_gm.ptr,
             self.ctx_xq.ptr,
             self.ctx_x_scale.ptr,
             self.ctx_x_gsum.ptr,
@@ -768,6 +777,7 @@ impl DFlash2Engine {
                 false,
                 dl.qkv_proj.qw.ptr + kv_qw_off,
                 dl.qkv_proj.sc_off.ptr + kv_so_off,
+                dl.kv_sc_off_gm.ptr,
                 self.ctx_xq.ptr,
                 self.ctx_x_scale.ptr,
                 self.ctx_x_gsum.ptr,
@@ -860,6 +870,7 @@ impl DFlash2Engine {
                     false,
                     dl.qkv_proj.qw.ptr + kv_qw_off,
                     dl.qkv_proj.sc_off.ptr + kv_so_off,
+                    dl.kv_sc_off_gm.ptr,
                     self.ctx_xq.ptr,
                     self.ctx_x_scale.ptr,
                     self.ctx_x_gsum.ptr,
@@ -966,7 +977,7 @@ impl DFlash2Engine {
                 0,
                 &[
                     Arg::P(lm_head_lo.qw.ptr),
-                    Arg::P(lm_head_lo.sc_off.ptr),
+                    Arg::P(lm_head_lo.sc_off_gm.ptr),
                     Arg::P(self.xq.ptr),
                     Arg::P(self.x_scale.ptr),
                     Arg::P(self.x_gsum.ptr),
@@ -1095,7 +1106,7 @@ impl DFlash2Engine {
                 0,
                 &[
                     Arg::P(lm_head_hi.qw.ptr),
-                    Arg::P(lm_head_hi.sc_off.ptr),
+                    Arg::P(lm_head_hi.sc_off_gm.ptr),
                     Arg::P(xq1.ptr),
                     Arg::P(xsc1.ptr),
                     Arg::P(xgs1.ptr),
@@ -1212,6 +1223,7 @@ impl DFlash2Engine {
                 false,
                 dl.qkv_proj.qw.ptr,
                 dl.qkv_proj.sc_off.ptr,
+                dl.qkv_proj.sc_off_gm.ptr,
                 self.xq.ptr,
                 self.x_scale.ptr,
                 self.x_gsum.ptr,
@@ -1280,6 +1292,7 @@ impl DFlash2Engine {
                 false,
                 dl.o_proj.qw.ptr,
                 dl.o_proj.sc_off.ptr,
+                dl.o_proj.sc_off_gm.ptr,
                 self.xq.ptr,
                 self.x_scale.ptr,
                 self.x_gsum.ptr,
@@ -1341,6 +1354,7 @@ impl DFlash2Engine {
                 false,
                 dl.mlp_gu.qw.ptr,
                 dl.mlp_gu.sc_off.ptr,
+                dl.mlp_gu.sc_off_gm.ptr,
                 self.xq.ptr,
                 self.x_scale.ptr,
                 self.x_gsum.ptr,
@@ -1367,6 +1381,7 @@ impl DFlash2Engine {
                 false,
                 dl.mlp_dn.qw.ptr,
                 dl.mlp_dn.sc_off.ptr,
+                dl.mlp_dn.sc_off_gm.ptr,
                 self.xq.ptr,
                 self.x_scale.ptr,
                 self.x_gsum.ptr,

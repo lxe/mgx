@@ -77,6 +77,53 @@ extern "C" __global__ void tp2_publish_q8_wc(
     }
 }
 
+// Block-32 symmetric Q4_0 quantizer -> Write-Combined mapped host memory!
+// Cuts TP=2 PCIe activation traffic by 47.1% vs Q8_0 (3,744 B/tok vs 7,072 B/tok)
+// and 71.9% vs BF16 (13,312 B/tok)!
+// Packed format: 16 bytes (1 uint4) per 32-element block; byte k = (u_even & 0xF) | (u_odd << 4),
+// where u = q + 8 in [1, 15], q in [-7, 7], dequant = (float(u) - 8.0f) * sc.
+// Grid: (ceil(H / 256), M), Block: 256 (8 warps = 8 blocks of 32 elements -> 8 uint4s + 1 uint4 scales!)
+extern "C" __global__ void tp2_publish_q4_wc(
+    const uint16_t* __restrict__ src,         // [M, H] bf16
+    int8_t* __restrict__ wc_qs,               // [M, H/2] packed u4 (2 nibbles/byte)
+    half* __restrict__ wc_sc,                 // [M, H/32] f16
+    int H
+) {
+    int m = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int g32 = blockIdx.x * 8 + wid;
+    int lane = threadIdx.x & 31;
+    if (g32 * 32 >= H) return;
+
+    const uint16_t* row = src + (size_t)m * H;
+    int i = g32 * 32 + lane;
+    float v = bf16_to_f32(row[i]);
+    float amax = warp_max(fabsf(v));
+    float sc = fmaxf(amax, 1e-12f) / 7.0f;
+    half sc_h = __float2half(sc);
+    float inv_sc = 1.0f / fmaxf(__half2float(sc_h), 1e-12f);
+    int q = max(-7, min(7, __float2int_rn(v * inv_sc)));
+    uint32_t uq = (uint32_t)(q + 8);
+    uint32_t uq_next = __shfl_down_sync(0xffffffffu, uq, 1);
+
+    __shared__ __align__(16) uint8_t sq[128];
+    __shared__ __align__(16) half s_sc[8];
+    if ((lane & 1) == 0) {
+        sq[wid * 16 + (lane >> 1)] = (uint8_t)((uq & 0xFu) | ((uq_next & 0xFu) << 4));
+    }
+    if (lane == 0) s_sc[wid] = sc_h;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(wc_qs) + (size_t)m * (H >> 1) + blockIdx.x * 128)[threadIdx.x] =
+            reinterpret_cast<const uint4*>(sq)[threadIdx.x];
+        if (threadIdx.x == 0) {
+            reinterpret_cast<uint4*>(wc_sc + (size_t)m * (H >> 5) + blockIdx.x * 8)[0] =
+                *reinterpret_cast<const uint4*>(s_sc);
+        }
+        __threadfence_system();
+    }
+}
+
 // Broadcast DFlash-2 quantized activations [15, H] i8 + x_scale[15] + x_gsum[15, H/256]
 // from GPU0 HBM to WC mapped host memory so GPU1 can run lm_head_hi in parallel!
 // Grid: (ceil(15 * H / (256 * 16))), Block: 256
@@ -193,14 +240,15 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused(
                 ss = __fmaf_rn(fv, fv, ss);
             }
         }
-    } else if (peer_mode == 1) {
+    } else if (peer_mode == 1 || peer_mode == 3) {
+        // peer_mode == 1: mapped host BF16 (ld_global_cv_u4); peer_mode == 3: local VRAM BF16 (PP=2 prefill!)
         const uint4* lv4 = reinterpret_cast<const uint4*>(loc_row);
         const uint4* pv4 = reinterpret_cast<const uint4*>(pb_row);
         uint4* sv4 = reinterpret_cast<uint4*>(s_v);
         int n8 = H >> 3;
         for (int v = threadIdx.x; v < n8; v += 256) {
             uint4 lu = lv4[v];
-            uint4 pu = ld_global_cv_u4(&pv4[v]);
+            uint4 pu = (peer_mode == 1) ? ld_global_cv_u4(&pv4[v]) : pv4[v];
             const uint16_t* lp = reinterpret_cast<const uint16_t*>(&lu);
             const uint16_t* pp = reinterpret_cast<const uint16_t*>(&pu);
             uint16_t out8[8];
@@ -212,6 +260,48 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused(
                 ss = __fmaf_rn(fv, fv, ss);
             }
             sv4[v] = *reinterpret_cast<const uint4*>(out8);
+        }
+    } else if (peer_mode == 4) {
+        // peer_mode == 4: Q4_0 WC -> ONE coherent 16-byte PCIe read per 32-element block (208 threads, 1 pass!)
+        if (threadIdx.x < 26) {
+            uint4 sc8 = ld_global_cv_u4(&reinterpret_cast<const uint4*>(ps_row)[threadIdx.x]);
+            const half* hp = reinterpret_cast<const half*>(&sc8);
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                s_ps[threadIdx.x * 8 + k] = __half2float(hp[k]);
+            }
+        }
+        __syncthreads();
+        const uint4* lv4 = reinterpret_cast<const uint4*>(loc_row);
+        const uint8_t* pq4_row = reinterpret_cast<const uint8_t*>(peer_qs) + (size_t)t * (H >> 1);
+        const uint4* pq4 = reinterpret_cast<const uint4*>(pq4_row);
+        uint4* sv4 = reinterpret_cast<uint4*>(s_v);
+        int n32 = H >> 5; // 208 blocks of 32 elements
+        for (int v = threadIdx.x; v < n32; v += 256) {
+            uint4 qu = ld_global_cv_u4(&pq4[v]); // 16 bytes = 32 4-bit nibbles in ONE 16B PCIe transaction!
+            float sc = s_ps[v];
+            const uint8_t* qb = reinterpret_cast<const uint8_t*>(&qu);
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                uint4 lu = lv4[v * 4 + c];
+                const uint16_t* lp = reinterpret_cast<const uint16_t*>(&lu);
+                uint16_t out8[8];
+                #pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    uint8_t packed = qb[c * 4 + b];
+                    float p0 = (float)((int)(packed & 0xFu) - 8) * sc;
+                    float p1 = (float)((int)(packed >> 4) - 8) * sc;
+                    uint16_t sb0 = f32_to_bf16(bf16_to_f32(lp[b * 2]) + p0);
+                    uint16_t sb1 = f32_to_bf16(bf16_to_f32(lp[b * 2 + 1]) + p1);
+                    out8[b * 2] = sb0;
+                    out8[b * 2 + 1] = sb1;
+                    float f0 = bf16_to_f32(sb0);
+                    float f1 = bf16_to_f32(sb1);
+                    ss = __fmaf_rn(f0, f0, ss);
+                    ss = __fmaf_rn(f1, f1, ss);
+                }
+                sv4[v * 4 + c] = *reinterpret_cast<const uint4*>(out8);
+            }
         }
     } else {
         // peer_mode == 2: Q8_0 WC -> coalesced uint4 (16 bytes = 16 int8s!) PCIe read!
@@ -337,5 +427,135 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused(
         reinterpret_cast<uint2*>(qrow + base)[0] = make_uint2(p0, p1);
         gsum = warp_sum_i32(gsum);
         if (lane == 0) gs_row[g] = (float)gsum;
+    }
+}
+
+// Wave-5B PP=2 Prefill Handoff: GPU1 pulls [M, H] BF16 hidden state from mapped host memory
+// into local VRAM `dst_h`, AND computes Layer 26 input_norm + INT8 quant + gsum in ONE fused kernel!
+// Grid: (M), Block: 256
+extern "C" __global__ void tp2_pull_bf16_rmsnorm_quant(
+    const uint16_t* __restrict__ src_host,  // [M, H] BF16 in mapped host memory
+    uint16_t* __restrict__ dst_h,           // [M, H] BF16 in GPU1 local VRAM
+    const float* __restrict__ norm_w,       // [H] F32 (pre-offset 1+w)
+    int8_t* __restrict__ xq,                // [M, H] i8
+    float* __restrict__ x_scale,            // [M] f32
+    float* __restrict__ x_gsum,             // [M, H/256] f32
+    int H,
+    float eps
+) {
+    int t = blockIdx.x;
+    const uint4* src4 = reinterpret_cast<const uint4*>(src_host + (size_t)t * H);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst_h + (size_t)t * H);
+    __shared__ __align__(16) uint16_t s_v[6656];
+    __shared__ float smem[8];
+    __shared__ float s_inv;
+    __shared__ float s_scale;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    float ss = 0.0f;
+    int n8 = H >> 3;
+    uint4* sv4 = reinterpret_cast<uint4*>(s_v);
+    for (int v = threadIdx.x; v < n8; v += 256) {
+        uint4 u = ld_global_cv_u4(&src4[v]);
+        dst4[v] = u;
+        sv4[v] = u;
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&u);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            float fv = bf16_to_f32(p[k]);
+            ss = __fmaf_rn(fv, fv, ss);
+        }
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_sum(v);
+        if (lane == 0) s_inv = rsqrtf(v / (float)H + eps);
+    }
+    __syncthreads();
+    float inv_rms = s_inv;
+
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < H; i += 256) {
+        uint16_t yb = f32_to_bf16(bf16_to_f32(s_v[i]) * inv_rms * norm_w[i]);
+        s_v[i] = yb;
+        amax = fmaxf(amax, fabsf(bf16_to_f32(yb)));
+    }
+    amax = warp_max(amax);
+    if (lane == 0) smem[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_max(v);
+        if (lane == 0) {
+            float sc = fmaxf(v, 1e-12f) / 127.0f;
+            s_scale = sc;
+            x_scale[t] = sc;
+        }
+    }
+    __syncthreads();
+    float inv_sc = 1.0f / s_scale;
+
+    int n_groups = H >> 8;
+    int8_t* qrow = xq + (size_t)t * H;
+    float* gs_row = x_gsum + (size_t)t * n_groups;
+    for (int g = wid; g < n_groups; g += 8) {
+        int base = (g << 8) + (lane << 3);
+        int gsum = 0;
+        uint32_t p0 = 0, p1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int q = max(-127, min(127, __float2int_rn(bf16_to_f32(s_v[base + k]) * inv_sc)));
+            gsum += q;
+            p0 |= ((uint32_t)(uint8_t)(int8_t)q) << (k * 8);
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int q = max(-127, min(127, __float2int_rn(bf16_to_f32(s_v[base + 4 + k]) * inv_sc)));
+            gsum += q;
+            p1 |= ((uint32_t)(uint8_t)(int8_t)q) << (k * 8);
+        }
+        reinterpret_cast<uint2*>(qrow + base)[0] = make_uint2(p0, p1);
+        gsum = warp_sum_i32(gsum);
+        if (lane == 0) gs_row[g] = (float)gsum;
+    }
+}
+
+// Compact 2-tap capture on GPU1 (layers 37 & 49 -> slots 0 & 1 of [M, 2, H])
+// Grid: (ceil((H/8)/256), M), Block: 256
+extern "C" __global__ void capture_tap_compact2_bf16(
+    const uint16_t* __restrict__ h_in,
+    uint16_t* __restrict__ tap_out2,
+    int H,
+    int slot2
+) {
+    int t = blockIdx.y;
+    int v = blockIdx.x * 256 + threadIdx.x;
+    int n8 = H >> 3;
+    if (v < n8) {
+        const uint4* src = reinterpret_cast<const uint4*>(h_in + (size_t)t * H);
+        uint4* dst = reinterpret_cast<uint4*>(tap_out2 + ((size_t)t * 2 + slot2) * H);
+        dst[v] = src[v];
+    }
+}
+
+// Scatter GPU1's compact [M, 2, H] taps (37 & 49) into GPU0's [M, 5, H] tap_buf at slots 3 & 4!
+// Grid: (ceil((H/8)/256), M, 2), Block: 256
+extern "C" __global__ void scatter_taps_34_bf16(
+    const uint16_t* __restrict__ tap_in2,
+    uint16_t* __restrict__ tap_out5,
+    int H
+) {
+    int t = blockIdx.y;
+    int slot2 = blockIdx.z;
+    int v = blockIdx.x * 256 + threadIdx.x;
+    int n8 = H >> 3;
+    if (v < n8) {
+        const uint4* src = reinterpret_cast<const uint4*>(tap_in2 + ((size_t)t * 2 + slot2) * H);
+        uint4* dst = reinterpret_cast<uint4*>(tap_out5 + ((size_t)t * 5 + 3 + slot2) * H);
+        dst[v] = src[v];
     }
 }
