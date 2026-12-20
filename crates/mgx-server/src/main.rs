@@ -482,8 +482,7 @@ fn run(cli: Cli) -> Result<()> {
                 &[ChatMessage {
                     role: "user".into(),
                     content: prompt,
-                    reasoning_content: None,
-                    name: None,
+                    ..Default::default()
                 }],
                 eff,
                 no_think,

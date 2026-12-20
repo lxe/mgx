@@ -17,7 +17,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use mgx_core::chat::{
-    render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT,
+    extract_tool_param_schemas, render_chat_prompt, render_chat_prompt_with_tools, ChatMessage,
+    ReasoningEffort, StreamSegmentParser, ToolCall, ToolParamSchemas, TOK_EOS, TOK_EOT,
 };
 use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use rust_embed::RustEmbed;
@@ -66,6 +67,12 @@ struct LiveStats {
 
 enum StreamEvent {
     Delta { reasoning: String, content: String },
+    ToolCall {
+        index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    },
     Done {
         prompt_tokens: usize,
         cached_tokens: usize,
@@ -81,7 +88,8 @@ enum StreamEvent {
 struct GenJob {
     prompt_ids: Vec<u32>,
     max_tokens: usize,
-    no_think: bool,
+    force_user_recipient: bool,
+    tool_schemas: ToolParamSchemas,
     params: SampleParams,
     stop: Vec<String>,
     tx: mpsc::UnboundedSender<StreamEvent>,
@@ -215,19 +223,22 @@ fn run_single_job(
     } else {
         sample_from_dist(&p0, rng.next_f32())
     };
-    let mut parser = StreamSegmentParser::new(job.no_think);
+    let mut parser =
+        StreamSegmentParser::with_tool_schemas(job.force_user_recipient, job.tool_schemas.clone());
 
     let mut acc_content = String::new();
     let mut completion_tokens = 0usize;
     let mut n_steps = 0usize;
+    let mut tool_call_count = 0usize;
     let mut finish_reason: &'static str = "length";
 
     let mut check_stop_and_emit = |tid: u32| -> bool {
-        if tid == TOK_EOS || tid == TOK_EOT {
-            finish_reason = "stop";
-            return true;
-        }
-        let piece = tok.decode(&[tid], false).unwrap_or_default();
+        let is_end = tid == TOK_EOS || tid == TOK_EOT;
+        let piece = if is_end {
+            String::new()
+        } else {
+            tok.decode(&[tid], false).unwrap_or_default()
+        };
         let d = parser.push(tid, &piece);
         if !d.content.is_empty() {
             acc_content.push_str(&d.content);
@@ -245,9 +256,30 @@ fn run_single_job(
                 return true;
             }
         }
+        for tc in d.tool_calls {
+            let idx = tool_call_count;
+            tool_call_count += 1;
+            if job
+                .tx
+                .send(StreamEvent::ToolCall {
+                    index: idx,
+                    id: tc.id,
+                    name: tc.name,
+                    arguments: tc.arguments,
+                })
+                .is_err()
+            {
+                finish_reason = "cancelled";
+                return true;
+            }
+        }
+        if is_end {
+            finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
+            return true;
+        }
         for s in &job.stop {
             if !s.is_empty() && acc_content.ends_with(s) {
-                finish_reason = "stop";
+                finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
                 return true;
             }
         }
@@ -558,18 +590,57 @@ fn extract_text(v: &Value) -> String {
 
 fn parse_openai_messages(raw: &[Value]) -> Vec<ChatMessage> {
     raw.iter()
-        .map(|m| ChatMessage {
-            role: m
-                .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("user")
-                .to_string(),
-            content: m.get("content").map(extract_text).unwrap_or_default(),
-            reasoning_content: m
-                .get("reasoning_content")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            name: m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        .map(|m| {
+            let tool_calls: Vec<ToolCall> = m
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .filter_map(|(i, tc)| {
+                            let f = tc.get("function")?;
+                            let name = f.get("name").and_then(|v| v.as_str())?.to_string();
+                            let id = tc
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("call_hist_{i}"));
+                            let arguments = match f.get("arguments") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(other) => {
+                                    serde_json::to_string(other).unwrap_or_else(|_| "{}".into())
+                                }
+                                None => "{}".into(),
+                            };
+                            Some(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            ChatMessage {
+                role: m
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user")
+                    .to_string(),
+                content: m.get("content").map(extract_text).unwrap_or_default(),
+                reasoning_content: m
+                    .get("reasoning_content")
+                    .or_else(|| m.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                name: m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                tool_call_id: m
+                    .get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                tool_calls,
+            }
         })
         .collect()
 }
@@ -612,6 +683,8 @@ struct ChatReq {
     enable_thinking: Option<bool>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
 }
 
 async fn health() -> Response {
@@ -769,7 +842,13 @@ async fn chat_completions(
         .and_then(ReasoningEffort::from_str_opt)
         .unwrap_or(st.cfg.default_effort);
 
-    let rendered = render_chat_prompt(&msgs, effort, no_think);
+    let tools_slice = req.tools.as_deref();
+    let has_tools = tools_slice.map_or(false, |t| !t.is_empty());
+    let force_user_recipient = no_think && !has_tools;
+    let tool_schemas = extract_tool_param_schemas(tools_slice);
+
+    let rendered =
+        render_chat_prompt_with_tools(&msgs, tools_slice, effort, force_user_recipient);
     let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
         Ok(enc) => enc.get_ids().to_vec(),
         Err(e) => {
@@ -800,7 +879,8 @@ async fn chat_completions(
         .send(GenJob {
             prompt_ids,
             max_tokens,
-            no_think,
+            force_user_recipient,
+            tool_schemas,
             params,
             stop,
             tx: ev_tx,
@@ -835,6 +915,45 @@ async fn chat_completions(
                         if !content.is_empty() {
                             delta.insert("content".into(), json!(content));
                         }
+                        let chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": null
+                            }]
+                        });
+                        let s = format!("data: {}\n\n", chunk);
+                        if byte_tx.send(Ok(Bytes::from(s))).await.is_err() {
+                            return;
+                        }
+                    }
+                    StreamEvent::ToolCall {
+                        index,
+                        id: tc_id,
+                        name,
+                        arguments,
+                    } => {
+                        let mut delta = serde_json::Map::new();
+                        if !sent_role {
+                            delta.insert("role".into(), json!("assistant"));
+                            sent_role = true;
+                        }
+                        delta.insert(
+                            "tool_calls".into(),
+                            json!([{
+                                "index": index,
+                                "id": tc_id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments
+                                }
+                            }]),
+                        );
                         let chunk = json!({
                             "id": id,
                             "object": "chat.completion.chunk",
@@ -910,11 +1029,27 @@ async fn chat_completions(
     } else {
         let mut reasoning = String::new();
         let mut content = String::new();
+        let mut tool_calls_out: Vec<Value> = Vec::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 StreamEvent::Delta { reasoning: r, content: c } => {
                     reasoning.push_str(&r);
                     content.push_str(&c);
+                }
+                StreamEvent::ToolCall {
+                    id: tc_id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    tool_calls_out.push(json!({
+                        "id": tc_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments
+                        }
+                    }));
                 }
                 StreamEvent::Done {
                     prompt_tokens,
@@ -928,9 +1063,16 @@ async fn chat_completions(
                     let prompt_new = prompt_tokens.saturating_sub(cached_tokens);
                     let mut msg = serde_json::Map::new();
                     msg.insert("role".into(), json!("assistant"));
-                    msg.insert("content".into(), json!(content));
+                    if content.is_empty() && !tool_calls_out.is_empty() {
+                        msg.insert("content".into(), Value::Null);
+                    } else {
+                        msg.insert("content".into(), json!(content));
+                    }
                     if !reasoning.is_empty() {
                         msg.insert("reasoning_content".into(), json!(reasoning));
+                    }
+                    if !tool_calls_out.is_empty() {
+                        msg.insert("tool_calls".into(), Value::Array(tool_calls_out));
                     }
                     return axum::Json(json!({
                         "id": id,
@@ -1009,8 +1151,7 @@ async fn anthropic_messages(
             msgs.push(ChatMessage {
                 role: "system".into(),
                 content: s,
-                reasoning_content: None,
-                name: None,
+                ..Default::default()
             });
         }
     }
@@ -1049,7 +1190,8 @@ async fn anthropic_messages(
         .send(GenJob {
             prompt_ids,
             max_tokens,
-            no_think,
+            force_user_recipient: no_think,
+            tool_schemas: ToolParamSchemas::new(),
             params,
             stop,
             tx: ev_tx,
@@ -1108,12 +1250,27 @@ async fn anthropic_messages(
                             }
                         }
                     }
+                    StreamEvent::ToolCall { id: tc_id, name, arguments, .. } => {
+                        if cur_kind.is_some() {
+                            let stop_ev = json!({"type": "content_block_stop", "index": block_idx});
+                            let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_stop\ndata: {stop_ev}\n\n")))).await;
+                            block_idx += 1;
+                            cur_kind = None;
+                        }
+                        let st_ev = json!({"type": "content_block_start", "index": block_idx, "content_block": {"type": "tool_use", "id": tc_id, "name": name, "input": {}}});
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_start\ndata: {st_ev}\n\n")))).await;
+                        let d_ev = json!({"type": "content_block_delta", "index": block_idx, "delta": {"type": "input_json_delta", "partial_json": arguments}});
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_delta\ndata: {d_ev}\n\n")))).await;
+                        let stop_ev = json!({"type": "content_block_stop", "index": block_idx});
+                        let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_stop\ndata: {stop_ev}\n\n")))).await;
+                        block_idx += 1;
+                    }
                     StreamEvent::Done { prompt_tokens, completion_tokens, finish_reason, .. } => {
                         if cur_kind.is_some() {
                             let stop_ev = json!({"type": "content_block_stop", "index": block_idx});
                             let _ = byte_tx.send(Ok(Bytes::from(format!("event: content_block_stop\ndata: {stop_ev}\n\n")))).await;
                         }
-                        let sr = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                        let sr = if finish_reason == "tool_calls" { "tool_use" } else if finish_reason == "length" { "max_tokens" } else { "end_turn" };
                         let md = json!({
                             "type": "message_delta",
                             "delta": {"stop_reason": sr, "stop_sequence": null},
@@ -1140,19 +1297,27 @@ async fn anthropic_messages(
     } else {
         let mut thinking = String::new();
         let mut text = String::new();
+        let mut tool_uses: Vec<Value> = Vec::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 StreamEvent::Delta { reasoning, content } => {
                     thinking.push_str(&reasoning);
                     text.push_str(&content);
                 }
+                StreamEvent::ToolCall { id: tc_id, name, arguments, .. } => {
+                    let input: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
+                    tool_uses.push(json!({"type": "tool_use", "id": tc_id, "name": name, "input": input}));
+                }
                 StreamEvent::Done { prompt_tokens, completion_tokens, finish_reason, .. } => {
                     let mut blocks = Vec::new();
                     if !thinking.is_empty() {
                         blocks.push(json!({"type": "thinking", "thinking": thinking}));
                     }
-                    blocks.push(json!({"type": "text", "text": text}));
-                    let sr = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                    if !text.is_empty() || tool_uses.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    blocks.extend(tool_uses);
+                    let sr = if finish_reason == "tool_calls" { "tool_use" } else if finish_reason == "length" { "max_tokens" } else { "end_turn" };
                     return axum::Json(json!({
                         "id": id,
                         "type": "message",
