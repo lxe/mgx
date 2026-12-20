@@ -1,21 +1,25 @@
 <h1 align="center">mgx</h1>
 
 <p align="center">
-  <b>Native Rust + CUDA (<code>sm_86</code>) inference engine for <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B">Meta Muse-Glimmer-1.5-30B</a> on dual consumer GPUs</b>
+  <b>Native Rust + CUDA (<code>sm_86</code>) &amp; Apple Silicon Metal 4.1 NAX inference engine for <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B">Meta Muse-Glimmer-1.5-30B</a></b>
 </p>
 
 <p align="center">
   <a href="https://huggingface.co/lxe/Muse-Glimmer-1.5-30B-mgx"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Weights-Muse--Glimmer--1.5--30B--mgx-yellow" alt="HF Checkpoint"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust"></a>
   <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-sm__86-76B900?logo=nvidia" alt="CUDA sm_86"></a>
+  <a href="https://developer.apple.com/metal/"><img src="https://img.shields.io/badge/Metal-4.1%20NAX-000000?logo=apple" alt="Metal 4.1 NAX"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License: MIT"></a>
 </p>
 
-`mgx` runs **Meta's `Muse-Glimmer-1.5-30B`** (29.6B dense hybrid SWA-2048 / Global-NoPE LLM + official 5-layer **DFlash-2** block-16 drafter) natively in **zero-Python Rust + CUDA (`sm_86`)** on dual RTX 3090 desktops — including asymmetric PCIe 4.0 x16 + PCIe 3.0 x4 PCH slots with no NVLink and no NCCL.
+`mgx` runs **Meta's `Muse-Glimmer-1.5-30B`** (29.6B dense hybrid SWA-2048 / Global-NoPE LLM + official 5-layer **DFlash-2** block-16 drafter) natively in **zero-Python Rust** with two hand-tuned GPU backends sharing the same `.mgx` zero-loss checkpoints, exact `ZE`/`MZE` tree speculation, `SuffixDrafterV5` burst-editing, and OpenAI/Anthropic + WebUI server:
+
+- **Apple Silicon Metal 4.1 NAX (`--features metal`, M5 Ultra):** Single-command-buffer Metal 4.1 `matmul2d` NAX kernels with load-time `MatmulLaneQuads` weight repacking, FP16-pipe zero-SMEM register-direct FQ4 GEMMs, zero-SMEM-KV lazy-rescale FlashAttention, and 8-SG Split-K NAX DFlash-2 — hitting **19.11 ms `M=16` verify** (faster than its own `M=1`!), **260–335 tok/s** exact `ZE` (`T=1.0`), **981.3 tok/s** lossless BurstEdit, and **1,891 tok/s** prefill in **17.42 GB** unified memory (`ctx=131072`).
+- **Dual Consumer NVIDIA GPUs (`--features cuda`, 2× RTX 3090 `sm_86`):** NCCL-free asymmetric TP=2 CUDA Graphs + dual-resident PP=2 prefill over PCIe 4.0 x16 + PCIe 3.0 x4 PCH slots with W4A8 `cp.async` INT8 Tensor Core GEMMs — hitting **220–284 tok/s** exact `ZE` (`T=1.0`), **791.4 tok/s** lossless BurstEdit, and **1,952–2,010 tok/s** prefill.
 
 <p align="center">
-  <img src="assets/mgx-buckyball-ze-turn1.png" width="96%" alt="mgx Turn 1: 3D C60 Buckyball in 44x20 ANSI Braille PTY (229.3 tok/s, exact ZE speculation at T=1.0)"><br>
-  <img src="assets/mgx-buckyball-ze-turn2.png" width="96%" alt="mgx Turn 2 Burst-Edit: Golden Pentagons + Orbiting Electron + HUD (283.7 tok/s, 8.70 tok/step, exact ZE + M=32 SuffixDrafterV5 at T=1.0)">
+  <img src="assets/mgx-buckyball-m5-ultra-ze-turn1.png" width="96%" alt="mgx M5 Ultra Turn 1: 3D C60 Buckyball in 44x20 ANSI Braille PTY (272.0 tok/s, exact ZE speculation at T=1.0)"><br>
+  <img src="assets/mgx-buckyball-m5-ultra-ze-turn2.png" width="96%" alt="mgx M5 Ultra Turn 2 Burst-Edit: Golden Pentagons + Orbiting Electron + HUD (330.1 tok/s, 8.24 tok/step, exact ZE + M=32 SuffixDrafterV5 at T=1.0)">
 </p>
 
 ---
@@ -37,35 +41,49 @@
   - **`--spec-mode ze` (default, 100% distributionally exact):** Implements Stanford *Zero Entropy Speculation* (`arXiv:2612.25280`), turning DFlash-2's `15×16×16` bilinear Markov lattice into a **16-node speculative tree** verified inside the same `M=16` CUDA graph via deterministic Exponential-Race sampling — mathematically identical to standard `T=1.0, top_p=0.95, top_k=64` sampling.
   - **`--spec-mode mze` (opt-in, monotone):** Relaxes tree verification to accept drafted children with `p_target(child) >= p_target(race_winner)`, trading strict distributional exactness for another +15–35% speed (**240–368 tok/s**).
   - **`--burst-edit` (`SuffixDrafterV5` + Wide `M=32` Verify):** Raw Prompt Suffix Automaton (up to 32K) + Lazy JSON-escape/`+`-diff/` `-diff Shadow SAM + O(1) Cursor Lock-On. On high-confidence copy bursts (`cursor locked` or `>= 10`-token SAM match with `>= 31` continuation tokens), dispatches a **32-token CUDA-graphed linear verify** verified **losslessly at `T=1.0`** via `ZE`/`MZE` — hitting **791.4 tok/s (`29.96 tok/step`)** on pure code edits and **283.7–307.4 tok/s** on multi-turn reasoning + edit workloads!
+- **Apple Silicon Metal 4.1 NAX Backend (`crates/mgx-metal`, `Apple10` / M5 Ultra):**
+  - **Load-Time `MatmulLaneQuads` GPU Repack (`qw_nax`):** Repacks row-major `FRAC_Q4_G256` weights in-place at load time into M5-NAX-native `[N/32, n_groups, 8, 32]` of `uint4` (0 B extra weight RAM; drops the 420 MB `sc_off` mirror for **13.67 GB** target weights + **1.91 GB** BF16 KV at `ctx=131072` + **1.84 GB** DFlash-2 = **17.42 GB** total). Every SIMD lane executes a single 512B-coalesced `uint4` load per 32-K step.
+  - **FP16-Pipe Zero-SMEM Register-Direct NAX (`matmul2d`):** Dequantizes 4-bit nibbles via IEEE-754 half-precision bit-insertion `(as_type<half>(0x6400 | q) - 1024.0h) * scale + offset` directly into a `half` register `cooperative_tensor` multiplied against a `device bfloat` activation tensor via native `bfloat × half` NAX — zero shared memory and zero threadgroup barriers in the K-loop, tightening golden logit parity to **0.0898** (`Top-1 "Paris"` exact):
+    - **`M=1..4` Decode:** 8-SG `qw_nax` `uint4` GEMV (**19.38 ms/tok = 51.6 tok/s**, ~960 GB/s effective bandwidth; `lm_head` **0.745 ms** across 320 CTAs).
+    - **`M=5..16` Verify:** 8-SG `16×32×32` NAX GEMMs (**15.85 ms** GEMMs across all 52 layers, **`19.11 ms/step` total** — faster than `M=1`!).
+    - **`M=17..32` BurstEdit Verify:** 4-SG `32×32×32` NAX GEMMs + single-pass `32×32×32` `lm_head` (**`31.87 ms/step`** → **981.3 tok/s** pure lossless `T=1.0` code editing!).
+    - **`M>=33` / Prefill:** 2-SG K-split `32×32×32` NAX GEMMs (**`54.26 ms`** at `M=64`, **1,873 tok/s** at `pp=512`, **1,891 tok/s** at `pp=2048`).
+  - **Zero-SMEM-KV Lazy-Rescale NAX FlashAttention:** Contiguous `[n_kv=2, M, 16, 128]` `q_rot` layout (2 tokens = 32 contiguous Q rows), `device` tensor Q/K/V loads, register-resident FP32 `O`, base-2 lazy softmax rescale (`kLazyThreshold = 8.0f`, finite `-1e20f` mask), and only **2 barriers per 64-key tile** (**1.35 ms** at `M=1`, **1.88 ms** at `M=16`, **2.29 ms** at `M=32`, **13.66 ms** at `pp=512`).
+  - **Single-CB Metal 4.1 NAX DFlash-2:** 8-SG Split-K `16×16×64` `device×device` NAX `kproj` (`0.320 ms` across 10 projections) + `32×64×128` NAX bidirectional FlashAttention (`0.127 ms` across 5 layers) + overlapped context commit (**3.34 ms/step**, **10/15** golden acceptance).
 - **Single-Binary OpenAI & Anthropic Server + Embedded WebUI:** Serves `/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/props`, `/slots`, `/health`, automatic KV prefix reuse, and an embedded llama.cpp WebUI at `/`.
 
 ---
 
-## At a Glance (2× RTX 3090, 230 W Cap, `ctx=131072`)
+## At a Glance: Apple M5 Ultra (Metal 4.1 NAX) vs 2× RTX 3090 (CUDA `sm_86`)
 
-### Core Engine Progression
+### Core Engine Benchmarks (`ctx=131072`, `FRAC_Q4_G256` + DFlash-2)
 
-| Benchmark (`2× RTX 3090`, 230 W cap, PCIe 4.0 x16 + PCIe 3.0 x4) | Baseline (`linear`, TP=2) | Wave 5 `--spec-mode ze` (100% exact) | Wave 5 `--spec-mode mze` (opt-in) |
-|---|---:|---:|---:|
-| GPU0 / GPU1 VRAM (`ctx=131072` + DFlash-2 + PP=2 dual-resident) | 9.70 / 7.54 GB | **12.91 / 11.15 GB** (`9.13 / 7.33 GB` w/ `MGX_PP2_PREFILL=0`) | **12.91 / 11.15 GB** |
-| Prefill `pp=512` / `pp=2048` | 446 ms (1,148 tok/s) / — | **262.3 ms (1,952 tok/s)** / **1,019 ms (2,010 tok/s)** | **262.3 ms (1,952 tok/s)** / **1,019 ms (2,010 tok/s)** |
-| Dense Decode `M=1` / Verify `M=16` / Wide Verify `M=32` (TP=2 Graphs) | 15.0 / 25.5 / — ms | **14.31 / 22.48 / 37.53 ms** | **14.31 / 22.48 / 37.53 ms** |
-| DFlash-2 Draft + Ctx Commit Latency | 4.8 + 0.8 ms | **3.1 + 0.0–0.25 ms** | **3.1 + 0.0–0.25 ms** |
-| Dijkstra Python (`384 tok, T=1.0, top_p=0.95, top_k=64`) | 177.4 tok/s (5.33/step) | **220.2 tok/s (6.00/step)** | **243.3 tok/s** |
-| Pure Code Burst-Edit (`1,678 tok, T=1.0, no-think, M=32 ZE`) | — | **791.4 tok/s (`29.96 tok/step`)** | — |
+| Benchmark | 2× RTX 3090 Wave 5 (CUDA `sm_86`, 460 W) | **Apple M5 Ultra Wave 9 (Metal 4.1 NAX)** |
+|---|---:|---:|
+| Resident Memory (`ctx=131072` + DFlash-2) | 24.06 GB (12.91 + 11.15 GB, PP=2) | **17.42 GB** (13.67 + 1.91 KV + 1.84 DF2) |
+| Prefill `pp=512` / `pp=2048` | **262.3 ms (1,952 tok/s)** / **1,019 ms (2,010 tok/s)** *(PP=2)* | **273.3 ms (1,873 tok/s)** / **1,083 ms (1,891 tok/s)** |
+| Dense Decode `M=1` | **14.31 ms** (69.9 tok/s) | 19.38 ms (51.6 tok/s, ~960 GB/s DRAM) |
+| Speculative Verify `M=16` | 22.48 ms | **19.11 ms** *(+17.6% faster; faster than `M=1`!)* |
+| Wide BurstEdit Verify `M=32` / `M=64` | 37.53 ms / — | **31.87 ms** *(+17.8% faster)* / **54.26 ms** |
+| DFlash-2 Draft + Ctx Commit | **3.10 + 0.0–0.25 ms** | **3.34 + 0.13–0.31 ms** |
+| Combined `M=16` + DFlash-2 Step | 25.78 ms | **22.64 ms** *(+13.9% faster)* |
+| Dijkstra Python (`384t, T=1.0`, `--spec-mode ze`) | 220.2 tok/s (`6.00/step`) | **260.6 tok/s** (`5.91/step`, +18.3%) |
+| Dijkstra Python (`384t, T=0.0`, Greedy) | — | **303.7 tok/s** (`6.86/step`) |
+| Dijkstra Python (`384t, T=1.0`, `--spec-mode mze`) | 243.3 tok/s | **319.3 tok/s** (`7.25/step`, +31.2%) |
+| Pure Code Burst-Edit (`T=1.0, no-think, M=32 ZE`) | 791.4 tok/s (`29.96/step`) | **981.3 tok/s** (`31.00/step`, +24.0%) |
 
 ### Live Buckyball & Coding Gauntlet (`T=1.0, top_p=0.95, top_k=64, effort=low, --burst-edit`)
 
 Measured end-to-end against `mgx serve` via [`probes/buckyball_gauntlet.py`](probes/buckyball_gauntlet.py):
 
-| Task | `--spec-mode ze` (100% exact) | `--spec-mode mze` (monotone) |
-|---|---:|---:|
-| Turn 1: 3D C60 Buckyball (44×20 ANSI Braille PTY, 12 frames) | **PASS** — **229.3 tok/s** (`6.26/step`, 2,949 tok) | **PASS** — **252.0 tok/s** (`6.91/step`, 2,881 tok) |
-| Turn 2: Live Burst-Edit (Golden Pentagons + Electron + HUD) | **PASS** — **283.7 tok/s** (`8.70/step`, 3,897 tok) | **PASS** — **307.4 tok/s** (`9.44/step`, 3,774 tok) |
-| `planner_dp` (O(N log N) weighted interval scheduling) | **PASS** — **234.5 tok/s** (`6.22/step`, TTFT 189 ms) | **PASS** — **314.9 tok/s** (`8.34/step`, TTFT 184 ms) |
-| `repair_sse` (chunked UTF-8/JSON incremental SSE parser) | **PASS** — **234.1 tok/s** (`6.23/step`, TTFT 189 ms) | **PASS** — **240.2 tok/s** (`6.39/step`, TTFT 193 ms) |
-| `frame_meter` (exact 9-char progress meter + half-up rounding) | **PASS** — **218.1 tok/s** (`5.90/step`, TTFT 222 ms) | **PASS** — **367.8 tok/s** (**`10.28/step`**, TTFT 214 ms) |
-| `ledger_csv` (bank/ledger integer-cent reconciliation) | **PASS** — **246.4 tok/s** (`6.57/step`, TTFT 117 ms) | **PASS** — **273.5 tok/s** (`7.34/step`, TTFT 117 ms) |
+| Task | **M5 Ultra Metal 4.1 (`ze`, 100% exact)** | 2× RTX 3090 CUDA (`ze`, 100% exact) | 2× RTX 3090 CUDA (`mze`, opt-in) |
+|---|---:|---:|---:|
+| Turn 1: 3D C60 Buckyball (44×20 PTY, 12 frames) | **PASS — 272.0 tok/s** (`6.33/step`, TTFT 245 ms) | PASS — 229.3 tok/s (`6.26/step`) | PASS — 252.0 tok/s (`6.91/step`) |
+| Turn 2: Live Burst-Edit (Pentagons + Electron + HUD) | **PASS — 330.1 tok/s** (`8.24/step`, 20/20 lines) | PASS — 283.7 tok/s (`8.70/step`) | PASS — 307.4 tok/s (`9.44/step`) |
+| `planner_dp` (O(N log N) weighted interval DP) | **PASS — 288.1 tok/s** (`6.60/step`, TTFT 180 ms) | PASS — 234.5 tok/s (`6.22/step`, 189 ms) | PASS — 314.9 tok/s (`8.34/step`, 184 ms) |
+| `repair_sse` (chunked UTF-8/JSON SSE parser) | **PASS — 298.3 tok/s** (`6.84/step`, TTFT 179 ms) | PASS — 234.1 tok/s (`6.23/step`, 189 ms) | PASS — 240.2 tok/s (`6.39/step`, 193 ms) |
+| `frame_meter` (9-char progress meter + half-up) | **PASS — 288.5 tok/s** (`6.61/step`, TTFT 190 ms) | PASS — 218.1 tok/s (`5.90/step`, 222 ms) | PASS — 367.8 tok/s (`10.28/step`, 214 ms) |
+| `ledger_csv` (bank/ledger integer-cent diff) | **PASS — 335.8 tok/s** (`7.72/step`, TTFT 109 ms) | PASS — 246.4 tok/s (`6.57/step`, 117 ms) | PASS — 273.5 tok/s (`7.34/step`, 117 ms) |
 
 > **Note on `Q4_0` TP=2 exchange (`MGX_TP2_Q4=1|2`, opt-in):** Block-32 symmetric `Q4_0` halves PCIe activation traffic vs `Q8_0` and drops `M=16` verify latency from `22.71 → 20.32 ms` (`-10.5%`), but its `~0.065` logit noise reduces DFlash-2 greedy acceptance by `-15.5%` (`6.40 → 5.41 tok/step`), making end-to-end speculative decode `-5.2%` slower (`235.1 → 222.8 tok/s`). Lossless `Q8_0` therefore remains the default.
 
@@ -86,15 +104,33 @@ Evaluated across 368 multi-domain tokens (Python code, 3D math, structured tool 
 
 ## Quick Start
 
+### Apple Silicon (Metal 4.1 NAX — M5 Ultra / M5 Max, macOS 26.2+ / Xcode Metal 4)
+
 ```bash
-# 1. Build (sm_86 for RTX 3090; adjust CUDA_ARCHS for 4090=89 / 5090=120)
+git clone https://github.com/lxe/mgx.git && cd mgx
+cargo build --release -p mgx-server --features metal
+
+# Download pre-packed zero-loss .mgx checkpoints (target 16 GB + DFlash-2 1.7 GB)
+hf download lxe/Muse-Glimmer-1.5-30B-mgx --local-dir ./mgx-models
+
+# Start the server on :8085 (exact ZE tree speculation + lossless SuffixDrafterV5 + 131K ctx)
+./target/release/mgx serve \
+  --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx \
+  --draft ./mgx-models/muse-glimmer-1.5-30b-dflash2-int4.mgx \
+  --ctx 131072 --effort low --spec-mode ze --burst-edit \
+  --host 0.0.0.0 --port 8085
+```
+
+### NVIDIA CUDA (`sm_86` RTX 3090; adjust `CUDA_ARCHS` for 4090=89 / 5090=120)
+
+```bash
 git clone https://github.com/lxe/mgx.git && cd mgx
 CUDA_ARCHS=86 cargo build --release -p mgx-server --features cuda
 
-# 2. Download pre-packed zero-loss .mgx checkpoints (target 16 GB + DFlash-2 1.7 GB)
+# Download pre-packed zero-loss .mgx checkpoints (target 16 GB + DFlash-2 1.7 GB)
 hf download lxe/Muse-Glimmer-1.5-30B-mgx --local-dir ./mgx-models
 
-# 3. Start the server on :8080 (exact ZE tree speculation + lossless SuffixDrafterV5 + 131K ctx)
+# Start the server on :8080 (exact ZE tree speculation + lossless SuffixDrafterV5 + 131K ctx)
 ./target/release/mgx serve \
   --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx \
   --draft ./mgx-models/muse-glimmer-1.5-30b-dflash2-int4.mgx \

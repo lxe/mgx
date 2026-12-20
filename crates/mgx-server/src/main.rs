@@ -2,19 +2,19 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mgx_core::chat::{render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT};
 use mgx_core::MgxFile;
-use mgx_cuda::{Topology, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use mgx_server::backend::{Topology, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use mgx_server::sampling::{
     build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
     verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
 };
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use mgx_server::server::{serve, ServeConfig};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
 #[derive(Parser)]
-#[command(name = "mgx", about = "Native Rust + CUDA SM86 engine for Muse-Glimmer-1.5-30B on dual RTX 3090")]
+#[command(name = "mgx", about = "Native Rust + CUDA SM86 / Metal 4.1 NAX engine for Muse-Glimmer-1.5-30B")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -130,7 +130,7 @@ enum Cmd {
     },
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Serve {
@@ -156,7 +156,7 @@ fn run(cli: Cli) -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             if let Some(dpath) = &draft {
                 let d_mgx = MgxFile::open(dpath)?;
                 eng.attach_dflash2(&mgx, &d_mgx)?;
@@ -192,7 +192,7 @@ fn run(cli: Cli) -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             eng.use_graphs = !no_graphs;
 
             let g: serde_json::Value = serde_json::from_slice(&std::fs::read(&golden)?)?;
@@ -272,7 +272,7 @@ fn run(cli: Cli) -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             eng.use_graphs = !no_graphs;
             eng.attach_dflash2(&mgx, &d_mgx)?;
 
@@ -350,7 +350,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let mgx = MgxFile::open(&model)?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             eng.use_graphs = !no_graphs;
 
             let prompt: Vec<u32> = (0..pp).map(|i| 1000 + (i as u32 % 50000)).collect();
@@ -416,8 +416,29 @@ fn run(cli: Cli) -> Result<()> {
                 20000.0 / ms_per_m32,
                 30000.0 / ms_per_m32
             );
+            #[cfg(feature = "metal")]
+            {
+                let block64 = [tok; 64];
+                for _ in 0..2 {
+                    let _ = eng.forward_linear64(&block64)?;
+                }
+                let t4 = Instant::now();
+                for _ in 0..n_steps {
+                    let _ = eng.forward_linear64(&block64)?;
+                }
+                let dt_m64 = t4.elapsed().as_secs_f64();
+                let ms_per_m64 = dt_m64 * 1e3 / n_steps as f64;
+                println!(
+                    "Verify M=64 ({} steps, graphs={}): {:.2} ms/step (-> {:.0} tok/s @ 40 acc, {:.0} tok/s @ 60 acc)",
+                    n_steps,
+                    !no_graphs,
+                    ms_per_m64,
+                    40000.0 / ms_per_m64,
+                    60000.0 / ms_per_m64
+                );
+            }
             if profile {
-                for &pm in &[1usize, 16, 32, 512] {
+                for &pm in &[1usize, 16, 32, 64, 512] {
                     let rows = eng.profile_breakdown(pm)?;
                     println!("--- Profile M={pm} (pos={}) ---", eng.pos);
                     for (k, v) in rows {
@@ -450,7 +471,7 @@ fn run(cli: Cli) -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_cuda::MgxEngine::load(&mgx, topo, ctx)?;
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             if let Some(dpath) = &draft {
                 let d_mgx = MgxFile::open(dpath)?;
                 eng.attach_dflash2(&mgx, &d_mgx)?;
@@ -702,9 +723,9 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 fn run(_cli: Cli) -> Result<()> {
-    anyhow::bail!("mgx must be built with --features cuda")
+    anyhow::bail!("mgx must be built with --features cuda or --features metal")
 }
 
 fn main() -> Result<()> {

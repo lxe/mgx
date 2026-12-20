@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 
-use mgx_cuda::{DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS};
+use crate::backend::{DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS};
 use crate::sampling::DraftTree16;
 
 const SHADOW_SENTINEL: u32 = u32::MAX;

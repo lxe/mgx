@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mgx-core",
     "crates/mgx-cuda",
+    "crates/mgx-metal",
     "crates/mgx-server",
 ]
 

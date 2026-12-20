@@ -19,7 +19,7 @@ use axum::Router;
 use mgx_core::chat::{
     render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT,
 };
-use mgx_cuda::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};

@@ -810,6 +810,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mgx-metal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "half",
+ "mgx-core",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mgx-server"
 version = "0.1.0"
 dependencies = [
@@ -820,6 +833,7 @@ dependencies = [
  "half",
  "mgx-core",
  "mgx-cuda",
+ "mgx-metal",
  "rust-embed",
  "serde",
  "serde_json",

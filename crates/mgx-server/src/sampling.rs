@@ -1,7 +1,7 @@
 //! Sampling (temperature, top_k, top_p, presence/repetition penalty), exact Leviathan
 //! rejection sampling for DFlash-2, and confidence-gated n-gram SuffixDrafter for burst edits.
 
-use mgx_cuda::{DraftBlockResult, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use crate::backend::{DraftBlockResult, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 
 /// Speculative verification mode for DFlash-2:
 /// - `Linear`: standard 15-token Markov chain + Leviathan rejection
