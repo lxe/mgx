@@ -180,7 +180,10 @@ fn run_single_job(
         common = prompt_len.saturating_sub(1);
     }
     let rollback = cached_tokens.len().saturating_sub(common);
-    let can_reuse = common > 0 && rollback <= 512;
+    // SWA-2048 ring buffer cap is 4096 on Metal (2592 on CUDA), so rollback up to 512 is always
+    // exact on CUDA and up to 2048 is exact on Metal!
+    let max_rollback: usize = if cfg!(feature = "metal") { 2048 } else { 512 };
+    let can_reuse = common > 0 && rollback <= max_rollback;
     let prefix_used = if can_reuse { common } else { 0 };
     if prefix_used == 0 {
         eng.reset();

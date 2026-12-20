@@ -9,9 +9,17 @@
 //! - Reasoning effort map: `low -> 8`, `medium -> 32`, `high -> 256`, `xhigh -> 512`
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+static GLOBAL_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_unique_call_id() -> String {
+    let seq = GLOBAL_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("call_mgx_{seq}")
+}
 
 pub const TOK_BOS: u32 = 200000;
 pub const TOK_EOS: u32 = 200001;
@@ -359,15 +367,10 @@ pub fn render_chat_prompt_with_tools(
     let mut out = String::with_capacity(4096);
     out.push_str("<|begin_of_text|>");
 
-    // Map tool_call_id -> function name across all messages for `role == "tool"` lookup.
+    // Track tool_call_id -> function name progressively while walking `messages` so even
+    // if an external client reuses an ID across turns, each `role == "tool"` resolves to
+    // the most recent preceding assistant tool call instead of mutating earlier turns!
     let mut tc_id_to_name: HashMap<&str, &str> = HashMap::new();
-    for m in messages {
-        for tc in &m.tool_calls {
-            if !tc.id.is_empty() && !tc.name.is_empty() {
-                tc_id_to_name.insert(tc.id.as_str(), tc.name.as_str());
-            }
-        }
-    }
 
     let (instructions, rest) = if let Some(first) = messages.first() {
         if first.role == "system" || first.role == "developer" {
@@ -451,6 +454,11 @@ pub fn render_chat_prompt_with_tools(
                 out.push_str("\n</tool_output><|eot|>");
             }
             "assistant" => {
+                for tc in &m.tool_calls {
+                    if !tc.id.is_empty() && !tc.name.is_empty() {
+                        tc_id_to_name.insert(tc.id.as_str(), tc.name.as_str());
+                    }
+                }
                 if let Some(ref r) = m.reasoning_content {
                     if !r.is_empty() {
                         out.push_str("<|start|>assistant to=self<|message|>");
@@ -663,7 +671,7 @@ pub fn parse_atem_calls(
             pcur = next_pcur;
         }
 
-        let id = format!("call_mgx_{}", *next_id);
+        let id = next_unique_call_id();
         *next_id += 1;
         calls.push(ToolCall {
             id,
@@ -680,7 +688,7 @@ pub fn parse_atem_calls(
         let trimmed = body.trim();
         if trimmed.starts_with('{') && trimmed.ends_with('}') {
             if let Ok(Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
-                let id = format!("call_mgx_{}", *next_id);
+                let id = next_unique_call_id();
                 *next_id += 1;
                 calls.push(ToolCall {
                     id,
