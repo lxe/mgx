@@ -14,7 +14,7 @@
 
 `mgx` runs **Meta's `Muse-Glimmer-1.5-30B`** (29.6B dense hybrid SWA-2048 / Global-NoPE LLM + official 5-layer **DFlash-2** block-16 drafter) natively in **zero-Python Rust** with two hand-tuned GPU backends sharing the same `.mgx` zero-loss checkpoints, exact `ZE`/`MZE` tree speculation, `SuffixDrafterV5` burst-editing, and OpenAI/Anthropic + WebUI server:
 
-- **Apple Silicon Metal 4.1 NAX (`--features metal`, M5 Ultra):** Single-command-buffer Metal 4.1 `matmul2d` NAX kernels with load-time `MatmulLaneQuads` weight repacking, FP16-pipe zero-SMEM register-direct FQ4 GEMMs, zero-SMEM-KV lazy-rescale FlashAttention, and 8-SG Split-K NAX DFlash-2 — hitting **19.11 ms `M=16` verify** (faster than its own `M=1`!), **260–335 tok/s** exact `ZE` (`T=1.0`), **981.3 tok/s** lossless BurstEdit, and **1,891 tok/s** prefill in **17.42 GB** unified memory (`ctx=131072`).
+- **Apple Silicon Metal 4.1 NAX (`--features metal`, M5 Ultra):** Single-command-buffer Metal 4.1 `matmul2d` NAX kernels with load-time `MatmulLaneQuads` weight repacking, FP16-pipe zero-SMEM register-direct FQ4 GEMMs, zero-SMEM-KV lazy-rescale FlashAttention, 8-SG Split-K NAX DFlash-2, and a **native 50-layer BF16 ViT-G/14 Vision Tower** — hitting **19.11 ms `M=16` verify** (faster than its own `M=1`!), **260–335 tok/s** exact `ZE` (`T=1.0`), **981.3 tok/s** lossless BurstEdit, **1,891 tok/s** prefill, **66.2 ms** (`504×560`, 360 tok) / **223.4 ms** (`1280×800`, 1,260 tok) lossless vision encoding (`cos_sim=0.999766`), and full **1,048,576 (1M) context** in **33.48 GB** unified memory.
 - **Dual Consumer NVIDIA GPUs (`--features cuda`, 2× RTX 3090 `sm_86`):** NCCL-free asymmetric TP=2 CUDA Graphs + dual-resident PP=2 prefill over PCIe 4.0 x16 + PCIe 3.0 x4 PCH slots with W4A8 `cp.async` INT8 Tensor Core GEMMs — hitting **220–284 tok/s** exact `ZE` (`T=1.0`), **791.4 tok/s** lossless BurstEdit, and **1,952–2,010 tok/s** prefill.
 
 <p align="center">
@@ -50,7 +50,8 @@
     - **`M>=33` / Prefill:** 2-SG K-split `32×32×32` NAX GEMMs (**`54.26 ms`** at `M=64`, **1,873 tok/s** at `pp=512`, **1,891 tok/s** at `pp=2048`).
   - **Zero-SMEM-KV Lazy-Rescale NAX FlashAttention:** Contiguous `[n_kv=2, M, 16, 128]` `q_rot` layout (2 tokens = 32 contiguous Q rows), `device` tensor Q/K/V loads, register-resident FP32 `O`, base-2 lazy softmax rescale (`kLazyThreshold = 8.0f`, finite `-1e20f` mask), and only **2 barriers per 64-key tile** (**1.35 ms** at `M=1`, **1.88 ms** at `M=16`, **2.29 ms** at `M=32`, **13.66 ms** at `pp=512`).
   - **Single-CB Metal 4.1 NAX DFlash-2:** 8-SG Split-K `16×16×64` `device×device` NAX `kproj` (`0.320 ms` across 10 projections) + `32×64×128` NAX bidirectional FlashAttention (`0.127 ms` across 5 layers) + overlapped context commit (**3.34 ms/step**, **10/15** golden acceptance).
-- **Single-Binary OpenAI & Anthropic Server + Embedded WebUI:** Serves `/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/props`, `/slots`, `/health`, automatic KV prefix reuse, and an embedded llama.cpp WebUI at `/`.
+  - **Single-CB 50-Layer BF16 ViT-G/14 Vision Tower (`--vision`, `3.84 GB`):** Lossless BF16 vision encoder (`D=1536, 16 heads, head_dim=96, I=8960`; 37 window + 13 full attention layers) with algebraic `temporal_patch_size=2` patch folding, `128×128` 8-SG `dynamic_extent` SLC-swizzled NAX GEMMs (**121.5 TFLOPS** on `fc2`, ~91.5% of M5 Ultra peak silicon) with register-direct fused bias/residual/single-SFU `exp2` exact GELU epilogues, single-call `64×64×96` 8-SG NAX bidirectional FlashAttention, vectorized `bfloat4` 2D axial RoPE (**998 GB/s**), fused `reverse_permute + ln_post + channel-major 2×2 pixel_shuffle`, 16-entry encoded-image LRU cache, and collision-free `0x8000_0000 | hash31` multimodal KV prefix caching (**`66.23 ms`** for `504×560` / `cos_sim=0.999766` vs PyTorch BF16; **`223.40 ms`** for `1280×800` desktop screenshots).
+- **Single-Binary OpenAI & Anthropic Server + Native Tool Calling + Embedded WebUI:** Serves `/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/props` (`"modalities": {"vision": true}`), `/slots`, `/health`, native Muse-Glimmer `<atem:function_calls>` tool calling (with parallel calls, schema-aware coercion, and globally unique call IDs), automatic text & multimodal KV prefix reuse, and an embedded llama.cpp WebUI at `/`.
 
 ---
 
@@ -71,6 +72,7 @@
 | Dijkstra Python (`384t, T=0.0`, Greedy) | — | **303.7 tok/s** (`6.86/step`) |
 | Dijkstra Python (`384t, T=1.0`, `--spec-mode mze`) | 243.3 tok/s | **319.3 tok/s** (`7.25/step`, +31.2%) |
 | Pure Code Burst-Edit (`T=1.0, no-think, M=32 ZE`) | 791.4 tok/s (`29.96/step`) | **981.3 tok/s** (`31.00/step`, +24.0%) |
+| Vision 50L BF16 ViT-G/14 (`504×560`, 360 tok / `1280×800`, 1,260 tok) | — | **66.23 ms** (`cos_sim=0.999766`) / **223.40 ms** (**121.5 TFLOPS**) |
 
 ### Live Buckyball & Coding Gauntlet (`T=1.0, top_p=0.95, top_k=64, effort=low, --burst-edit`)
 
@@ -110,14 +112,15 @@ Evaluated across 368 multi-domain tokens (Python code, 3D math, structured tool 
 git clone https://github.com/lxe/mgx.git && cd mgx
 cargo build --release -p mgx-server --features metal
 
-# Download pre-packed zero-loss .mgx checkpoints (target 16 GB + DFlash-2 1.7 GB)
+# Download pre-packed zero-loss .mgx checkpoints (target 16 GB + DFlash-2 1.7 GB + Vision 3.6 GB)
 hf download lxe/Muse-Glimmer-1.5-30B-mgx --local-dir ./mgx-models
 
-# Start the server on :8085 (exact ZE tree speculation + lossless SuffixDrafterV5 + 131K ctx)
+# Start the server on :8085 (1M ctx + exact ZE tree speculation + lossless SuffixDrafterV5 + 50L BF16 Vision)
 ./target/release/mgx serve \
   --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx \
   --draft ./mgx-models/muse-glimmer-1.5-30b-dflash2-int4.mgx \
-  --ctx 131072 --effort low --spec-mode ze --burst-edit \
+  --vision ./mgx-models/muse-glimmer-1.5-30b-vision-bf16.mgx \
+  --ctx 1048576 --effort low --spec-mode ze --burst-edit \
   --host 0.0.0.0 --port 8085
 ```
 
@@ -147,6 +150,7 @@ If you prefer to pack the `.mgx` files yourself directly from Meta's HuggingFace
 ```bash
 python3 quant/pack_mgx.py int4 --src /path/to/Muse-Glimmer-1.5-30B-INT4 --out muse-glimmer-1.5-30b-int4.mgx
 python3 quant/pack_mgx.py dflash2 --src /path/to/Muse-Glimmer-1.5-30B-INT4-assistant --out muse-glimmer-1.5-30b-dflash2-int4.mgx
+python3 quant/pack_mgx.py vision-bf16 --src /path/to/Muse-Glimmer-1.5-30B --out muse-glimmer-1.5-30b-vision-bf16.mgx
 ```
 
 ### Verification & Benchmarking
@@ -157,6 +161,9 @@ python3 quant/pack_mgx.py dflash2 --src /path/to/Muse-Glimmer-1.5-30B-INT4-assis
 
 # Verify DFlash-2 draft acceptance parity
 ./target/release/mgx verify-dflash --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx --draft ./mgx-models/muse-glimmer-1.5-30b-dflash2-int4.mgx --golden probes/golden_dflash2.json --topology tp2
+
+# Verify 50-layer BF16 Vision Tower parity (cos_sim=0.999766 vs PyTorch BF16)
+./target/release/mgx verify-vision --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx --vision ./mgx-models/muse-glimmer-1.5-30b-vision-bf16.mgx --golden probes/golden_vision.json --image /path/to/test.png
 
 # Profile kernel timings (M=1, M=16, M=512)
 ./target/release/mgx bench --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx --topology tp2 --ctx 131072 --profile

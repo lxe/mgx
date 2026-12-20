@@ -353,6 +353,94 @@ def pack_dflash2_int4(args):
     sz = w.finalize()
     print(f"Wrote {args.out}: {sz/1e9:.2f} GB ({len(w.tensors)} tensors) in {time.time()-t0:.1f}s")
 
+def pack_vision_bf16(args):
+    """Pack Muse-Glimmer-1.5 50-layer BF16 ViT-G/14 vision tower + adapter + projection.
+    - Fuses q_proj/k_proj/v_proj -> qkv.weight [4608, 1536] & qkv.bias [4608] (F32)
+    - Pre-folds temporal_patch_size=2 for still images: patch_embed_img.weight [1536, 608] (padded to 32)
+      and retains full patch_embed.weight [1536, 1176] for future video support
+    - Stores LayerNorm weights/biases & linear biases in FP32 for exact precision; all GEMM weights BF16.
+    """
+    t0 = time.time()
+    r = ShardReader(args.src)
+    cfg = json.load(open(os.path.join(args.src, "config.json")))
+    vc = cfg["vision_config"]
+    vmeta = {
+        "source": args.src,
+        "out_hidden_size": cfg.get("out_hidden_size", 6144),
+        "projector_hidden_size": cfg.get("projector_hidden_size", 4096),
+        "projector_hidden_act": cfg.get("projector_hidden_act", "gelu"),
+        "text_hidden_size": cfg["text_config"]["hidden_size"],
+        "text_rms_norm_eps": cfg["text_config"]["rms_norm_eps"],
+        "image_token_id": cfg.get("image_token_id", 200092),
+        "image_start_token_id": 200080,
+        "image_end_token_id": 200081,
+    }
+    w = MgxWriter(args.out, "muse_glimmer_1_5_vision", "bf16", vc, vmeta)
+
+    def read_f32(name: str) -> np.ndarray:
+        raw, dt, sh = r.read_raw(name)
+        if dt == "BF16":
+            return bf16_bytes_to_fp32(raw, sh)
+        return np.frombuffer(raw, dtype=np.float32).reshape(sh).copy()
+
+    def read_bf16(name: str):
+        raw, dt, sh = r.read_raw(name)
+        assert dt == "BF16", (name, dt)
+        return raw, sh
+
+    # 1. Patch embedder: full [1536, 1176] + pre-folded image [1536, 608] (K=588 padded to 608)
+    pe_f32 = read_f32("model.vision_tower.patch_embedder.patch_embedding.weight")
+    assert pe_f32.shape == (1536, 1176), pe_f32.shape
+    w.add_tensor("patch_embed.weight", "BF16", list(pe_f32.shape), fp32_to_bf16_bytes(pe_f32))
+    pe_img = np.zeros((1536, 608), dtype=np.float32)
+    pe_img[:, :588] = pe_f32[:, :588] + pe_f32[:, 588:]
+    w.add_tensor("patch_embed_img.weight", "BF16", [1536, 608], fp32_to_bf16_bytes(pe_img))
+
+    pos_raw, pos_sh = read_bf16("model.vision_tower.patch_embedder.position_embedding_table.weight")
+    w.add_tensor("pos_embed.weight", "BF16", pos_sh, pos_raw)
+
+    for nm in ["ln_pre.weight", "ln_pre.bias", "ln_post.weight", "ln_post.bias"]:
+        arr = read_f32(f"model.vision_tower.{nm}")
+        w.add_tensor(nm, "F32", list(arr.shape), arr.astype(np.float32).tobytes())
+
+    # 2. All 50 ViT layers with fused QKV
+    n_layers = vc["num_hidden_layers"]
+    for l in range(n_layers):
+        lp = f"model.vision_tower.layers.{l}"
+        op = f"layers.{l}"
+        for nm in ["norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"]:
+            arr = read_f32(f"{lp}.{nm}")
+            w.add_tensor(f"{op}.{nm}", "F32", list(arr.shape), arr.astype(np.float32).tobytes())
+
+        qw, qsh = read_bf16(f"{lp}.attn.q_proj.weight")
+        kw, ksh = read_bf16(f"{lp}.attn.k_proj.weight")
+        vw, vsh = read_bf16(f"{lp}.attn.v_proj.weight")
+        assert qsh == ksh == vsh == [1536, 1536]
+        w.add_tensor(f"{op}.attn.qkv.weight", "BF16", [4608, 1536], qw + kw + vw)
+
+        qb = read_f32(f"{lp}.attn.q_proj.bias")
+        kb = read_f32(f"{lp}.attn.k_proj.bias")
+        vb = read_f32(f"{lp}.attn.v_proj.bias")
+        w.add_tensor(f"{op}.attn.qkv.bias", "F32", [4608], np.concatenate([qb, kb, vb]).astype(np.float32).tobytes())
+
+        for lin in ["attn.proj", "mlp.fc1", "mlp.fc2"]:
+            rw, sh = read_bf16(f"{lp}.{lin}.weight")
+            w.add_tensor(f"{op}.{lin}.weight", "BF16", sh, rw)
+            rb = read_f32(f"{lp}.{lin}.bias")
+            w.add_tensor(f"{op}.{lin}.bias", "F32", list(rb.shape), rb.astype(np.float32).tobytes())
+
+    # 3. Adapter & projection
+    for src_n, dst_n in [
+        ("model.vision_adapter.fc1.weight", "adapter.fc1.weight"),
+        ("model.vision_adapter.fc2.weight", "adapter.fc2.weight"),
+        ("model.vision_projection.weight", "projection.weight"),
+    ]:
+        rw, sh = read_bf16(src_n)
+        w.add_tensor(dst_n, "BF16", sh, rw)
+
+    sz = w.finalize()
+    print(f"Wrote {args.out}: {sz/1e9:.2f} GB ({len(w.tensors)} tensors) in {time.time()-t0:.1f}s")
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -366,11 +454,17 @@ def main():
     p2.add_argument("--src", required=True)
     p2.add_argument("--out", required=True)
 
+    p3 = sub.add_parser("vision-bf16")
+    p3.add_argument("--src", required=True)
+    p3.add_argument("--out", required=True)
+
     args = ap.parse_args()
     if args.cmd == "int4":
         pack_int4_target(args)
     elif args.cmd == "dflash2-int4":
         pack_dflash2_int4(args)
+    elif args.cmd == "vision-bf16":
+        pack_vision_bf16(args)
 
 if __name__ == "__main__":
     main()

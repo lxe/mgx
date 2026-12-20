@@ -28,6 +28,8 @@ enum Cmd {
         model: PathBuf,
         #[arg(long)]
         draft: Option<PathBuf>,
+        #[arg(long)]
+        vision: Option<PathBuf>,
         #[arg(long, default_value = "Muse-Glimmer-1.5-30B")]
         model_name: String,
         #[arg(long, default_value = "0.0.0.0")]
@@ -79,6 +81,21 @@ enum Cmd {
         ctx: usize,
         #[arg(long)]
         no_graphs: bool,
+    },
+    /// Verify exact BF16 Vision Tower parity & speed against PyTorch golden_vision.json
+    VerifyVision {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        vision: PathBuf,
+        #[arg(long)]
+        golden: PathBuf,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long)]
+        bench_image: Option<PathBuf>,
+        #[arg(long, default_value = "metal")]
+        topology: String,
     },
     /// Benchmark prefill, raw M=1 decode, and M=16 block-verify step latency
     Bench {
@@ -136,6 +153,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Serve {
             model,
             draft,
+            vision,
             model_name,
             host,
             port,
@@ -161,6 +179,10 @@ fn run(cli: Cli) -> Result<()> {
                 let d_mgx = MgxFile::open(dpath)?;
                 eng.attach_dflash2(&mgx, &d_mgx)?;
             }
+            if let Some(vpath) = &vision {
+                let v_mgx = MgxFile::open(vpath)?;
+                eng.attach_vision(&v_mgx)?;
+            }
             let cfg = ServeConfig {
                 model_name,
                 host,
@@ -172,6 +194,7 @@ fn run(cli: Cli) -> Result<()> {
                 burst_edit,
                 spec_mode: SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe),
                 has_dflash2: eng.has_dflash2(),
+                has_vision: eng.supports_vision(),
                 webui_dir,
             };
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -337,6 +360,128 @@ fn run(cli: Cli) -> Result<()> {
             eng.commit_verified_dflash(block_start, n_acc + 1)?;
             anyhow::ensure!(anchor == ref_anchor, "Anchor token mismatch!");
             anyhow::ensure!(n_acc >= 6, "Expected >= 6 accepted tokens, got {}", n_acc);
+            Ok(())
+        }
+        Cmd::VerifyVision {
+            model,
+            vision,
+            golden,
+            image,
+            bench_image,
+            topology,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let v_mgx = MgxFile::open(&vision)?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::SingleGpu);
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, 4096)?;
+            eng.attach_vision(&v_mgx)?;
+
+            let raw_img = std::fs::read(&image)?;
+            // Warmup + timed run
+            let _ = eng.encode_image_raw(&raw_img)?;
+            let (patches, gh, gw) = mgx_core::vision::preprocess_image_bytes(
+                &raw_img,
+                mgx_core::vision::VIS_MAX_IMAGE_TOKENS,
+            )?;
+            let t0 = Instant::now();
+            let enc = eng.encode_patches_raw(&patches, gh, gw)?;
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let g: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&golden)?)?;
+            let g_gh = g["grid_h"].as_u64().unwrap() as usize;
+            let g_gw = g["grid_w"].as_u64().unwrap() as usize;
+            anyhow::ensure!(
+                gh == g_gh && gw == g_gw,
+                "grid mismatch: got {gh}x{gw}, expected {g_gh}x{g_gw}"
+            );
+
+            let h = eng.cfg.hidden_size;
+            let f32_all: Vec<f32> = enc
+                .embeds_bf16
+                .iter()
+                .map(|&bits| f32::from_bits((bits as u32) << 16))
+                .collect();
+            let mut max_diff = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (r_str, vals) in g["sample_rows"].as_object().unwrap() {
+                let r: usize = r_str.parse()?;
+                let arr = vals.as_array().unwrap();
+                let mut row_max = 0.0f32;
+                for (c, v) in arr.iter().enumerate() {
+                    let ref_v = v.as_f64().unwrap() as f32;
+                    let got_v = f32_all[r * h + c];
+                    let d = (got_v - ref_v).abs();
+                    row_max = row_max.max(d);
+                    max_diff = max_diff.max(d);
+                    dot += (got_v as f64) * (ref_v as f64);
+                    na += (got_v as f64) * (got_v as f64);
+                    nb += (ref_v as f64) * (ref_v as f64);
+                }
+                let rnorm: f32 = f32_all[r * h..(r + 1) * h]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt();
+                println!(
+                    "[verify-vision] row {r:3}: norm={rnorm:.4}, max_diff={row_max:.5}, got[..4]={:?}",
+                    &f32_all[r * h..r * h + 4]
+                );
+            }
+            let cos_sim = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            let mean: f32 = f32_all.iter().sum::<f32>() / (f32_all.len() as f32);
+            let std: f32 = (f32_all.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>()
+                / (f32_all.len() as f32))
+                .sqrt();
+            println!(
+                "[verify-vision] grid={gh}x{gw} ({} patches -> {} tok) | GPU={:.2} ms (wall={:.2} ms) | cos_sim={:.6} | max_diff={:.5} | mean={:.5} (ref {:.5}) std={:.5} (ref {:.5})",
+                gh * gw,
+                enc.n_tokens,
+                enc.encode_ms,
+                wall_ms,
+                cos_sim,
+                max_diff,
+                mean,
+                g["global_mean"].as_f64().unwrap(),
+                std,
+                g["global_std"].as_f64().unwrap(),
+            );
+            anyhow::ensure!(
+                cos_sim > 0.998 && max_diff < 0.25,
+                "vision parity failed: cos_sim={cos_sim}, max_diff={max_diff}"
+            );
+            println!("VERIFY-VISION PASS!");
+            if let Some(bpath) = bench_image {
+                let raw_b = std::fs::read(&bpath)?;
+                let (bp, bgh, bgw) = mgx_core::vision::preprocess_image_bytes(
+                    &raw_b,
+                    mgx_core::vision::VIS_MAX_IMAGE_TOKENS,
+                )?;
+                // Warmup + 3 runs
+                let _ = eng.encode_patches_raw(&bp, bgh, bgw)?;
+                let mut best_gpu = f64::INFINITY;
+                let mut best_wall = f64::INFINITY;
+                let mut btok = 0usize;
+                for _ in 0..3 {
+                    let tb = Instant::now();
+                    let benc = eng.encode_patches_raw(&bp, bgh, bgw)?;
+                    let bw = tb.elapsed().as_secs_f64() * 1e3;
+                    best_gpu = best_gpu.min(benc.encode_ms);
+                    best_wall = best_wall.min(bw);
+                    btok = benc.n_tokens;
+                }
+                println!(
+                    "[bench-vision] {} -> grid={}x{} ({} patches -> {} tok) | best GPU={:.2} ms (wall={:.2} ms)",
+                    bpath.display(),
+                    bgh,
+                    bgw,
+                    bgh * bgw,
+                    btok,
+                    best_gpu,
+                    best_wall,
+                );
+            }
             Ok(())
         }
         Cmd::Bench {

@@ -195,6 +195,81 @@ int mgx_metal_dflash_draft(
     float* out_scores                // [15 * 16 * 16]
 );
 
+// ---- 50-Layer BF16 ViT-G/14 Vision Tower (Metal 4.1 NAX) ----
+typedef struct {
+    int32_t hidden_size;           // 1536
+    int32_t intermediate_size;     // 8960
+    int32_t num_hidden_layers;     // 50
+    int32_t num_attention_heads;   // 16
+    int32_t head_dim;              // 96
+    int32_t out_hidden_size;       // 6144
+    int32_t projector_hidden_size; // 4096
+    int32_t text_hidden_size;      // 6656
+    float   layer_norm_eps;        // 1e-5
+    float   text_rms_norm_eps;     // 1e-5
+    const uint8_t* is_full_attn;   // [num_hidden_layers]
+} MgxVisionDesc;
+
+typedef struct {
+    uint32_t q_start;
+    uint32_t seg_start;
+    uint32_t seg_end;
+    uint32_t pad;
+} MgxVisAttnTile;
+
+int mgx_metal_vision_init(
+    MgxMetalHandle* h,
+    const MgxVisionDesc* desc,
+    const uint16_t* patch_img_bf16,   // [1536, 608]
+    const uint16_t* pos_embed_bf16,   // [1024, 1536]
+    const float*    ln_pre_w,         // [1536]
+    const float*    ln_pre_b,         // [1536]
+    const float*    ln_post_w,        // [1536]
+    const float*    ln_post_b,        // [1536]
+    const uint16_t* adapter_fc1_bf16, // [4096, 6144]
+    const uint16_t* adapter_fc2_bf16, // [4096, 4096]
+    const uint16_t* proj_bf16         // [6656, 4096]
+);
+
+int mgx_metal_vision_set_layer(
+    MgxMetalHandle* h,
+    int32_t layer,
+    const float*    norm1_w,
+    const float*    norm1_b,
+    const uint16_t* qkv_bf16,  // [4608, 1536]
+    const float*    qkv_b,     // [4608]
+    const uint16_t* proj_bf16, // [1536, 1536]
+    const float*    proj_b,    // [1536]
+    const float*    norm2_w,
+    const float*    norm2_b,
+    const uint16_t* fc1_bf16,  // [8960, 1536]
+    const float*    fc1_b,     // [8960]
+    const uint16_t* fc2_bf16,  // [1536, 8960]
+    const float*    fc2_b      // [1536]
+);
+
+uint64_t mgx_metal_vision_vram_bytes(const MgxMetalHandle* h);
+
+// Encode one image in ONE single Metal command buffer:
+// `patches_bf16`: [N_pad * 608] BF16, writes `out_embeds_bf16`: [N_tok * 6656] BF16.
+int mgx_metal_vision_encode(
+    MgxMetalHandle* h,
+    const uint16_t*       patches_bf16,
+    int32_t               grid_h,
+    int32_t               grid_w,
+    const int32_t*        interp_idx,  // [N * 4]
+    const float*          interp_wt,   // [N * 4]
+    const int32_t*        win_idx,     // [N]
+    const int32_t*        rev_idx,     // [N]
+    const float*          cos_sin,     // [N * 192]
+    const MgxVisAttnTile* win_tiles,
+    int32_t               n_win_tiles,
+    const MgxVisAttnTile* full_tiles,
+    int32_t               n_full_tiles,
+    uint16_t*             out_embeds_bf16,
+    double*               out_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

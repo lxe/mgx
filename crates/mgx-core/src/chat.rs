@@ -28,9 +28,16 @@ pub const TOK_EOT: u32 = 200008;
 pub const TOK_PAD: u32 = 200018;
 pub const TOK_START: u32 = 200022;
 pub const TOK_MESSAGE: u32 = 200023;
+pub const TOK_IMAGE_START: u32 = 200080;
+pub const TOK_IMAGE_END: u32 = 200081;
 pub const TOK_VIDEO: u32 = 200091;
 pub const TOK_IMAGE: u32 = 200092;
+pub const TOK_PATCH: u32 = 200092;
 pub const TOK_MASK: u32 = 201818;
+
+/// Internal sentinel placed in `ChatMessage::content` for each attached image part so
+/// user/tool literal `<|patch|>` strings stay escaped while real images render as `<|patch|>`.
+pub const IMG_SENTINEL: &str = "\u{E000}MGX_IMG_PLACEHOLDER\u{E001}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +95,10 @@ fn esc(s: &str) -> String {
     s.replace("<|", "< |")
         .replace("<image>", "< image>")
         .replace("<video>", "< video>")
+}
+
+fn esc_with_images(s: &str) -> String {
+    esc(s).replace(IMG_SENTINEL, "<|patch|>")
 }
 
 fn esc_header(s: &str) -> String {
@@ -430,7 +441,7 @@ pub fn render_chat_prompt_with_tools(
             }
             "user" => {
                 out.push_str("<|start|>user<|message|>");
-                out.push_str(&esc(&m.content));
+                out.push_str(&esc_with_images(&m.content));
                 out.push_str("<|eot|>");
             }
             "tool" => {
@@ -450,7 +461,7 @@ pub fn render_chat_prompt_with_tools(
                 out.push_str("<|message|><tool_output name=\"");
                 out.push_str(&esc_attr(tname));
                 out.push_str("\">\n");
-                out.push_str(&esc(&m.content));
+                out.push_str(&esc_with_images(&m.content));
                 out.push_str("\n</tool_output><|eot|>");
             }
             "assistant" => {

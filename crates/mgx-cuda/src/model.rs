@@ -2451,4 +2451,39 @@ impl MgxEngine {
         out.push(("TOTAL".to_string(), tot_ms));
         Ok(out)
     }
+
+    pub fn supports_vision(&self) -> bool {
+        false
+    }
+
+    pub fn attach_vision(&mut self, _vision_mgx: &MgxFile) -> Result<()> {
+        bail!("vision tower is currently implemented on the Metal 4.1 backend (--features metal)")
+    }
+
+    pub fn encode_patches_raw(
+        &self,
+        _patches_bf16: &[u16],
+        _grid_h: usize,
+        _grid_w: usize,
+    ) -> Result<mgx_core::vision::EncodedImage> {
+        bail!("vision tower is not attached")
+    }
+
+    pub fn encode_image_raw(
+        &self,
+        _raw_bytes: &[u8],
+    ) -> Result<std::sync::Arc<mgx_core::vision::EncodedImage>> {
+        bail!("vision tower is not attached")
+    }
+
+    pub fn prefill_multimodal_with_dflash(
+        &mut self,
+        tokens: &[u32],
+        img_spans: &[(usize, std::sync::Arc<mgx_core::vision::EncodedImage>)],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if !img_spans.is_empty() {
+            bail!("vision prefill is not enabled on this backend");
+        }
+        self.prefill_with_dflash(tokens)
+    }
 }

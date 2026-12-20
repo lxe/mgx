@@ -16,10 +16,13 @@ use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use base64::Engine as _;
 use mgx_core::chat::{
     extract_tool_param_schemas, render_chat_prompt, render_chat_prompt_with_tools, ChatMessage,
-    ReasoningEffort, StreamSegmentParser, ToolCall, ToolParamSchemas, TOK_EOS, TOK_EOT,
+    ReasoningEffort, StreamSegmentParser, ToolCall, ToolParamSchemas, IMG_SENTINEL, TOK_EOS,
+    TOK_EOT, TOK_IMAGE_END, TOK_IMAGE_START, TOK_PATCH,
 };
+use mgx_core::vision::{image_prefix_tag, EncodedImage, ImageInput};
 use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -49,6 +52,7 @@ pub struct ServeConfig {
     pub burst_edit: bool,
     pub spec_mode: SpecMode,
     pub has_dflash2: bool,
+    pub has_vision: bool,
     pub webui_dir: Option<PathBuf>,
 }
 
@@ -87,6 +91,7 @@ enum StreamEvent {
 
 struct GenJob {
     prompt_ids: Vec<u32>,
+    images: Vec<ImageInput>,
     max_tokens: usize,
     force_user_recipient: bool,
     tool_schemas: ToolParamSchemas,
@@ -160,7 +165,49 @@ fn run_single_job(
     stats: &Arc<Mutex<LiveStats>>,
     job: &GenJob,
 ) -> Result<()> {
-    let prompt_len = job.prompt_ids.len();
+    // Expand multimodal `<|patch|>` placeholders into `<|image_start|> + N*<|patch|> + <|image_end|>`
+    // with collision-free synthetic high-bit prefix-cache keys (matching q4x!).
+    let (expanded_ids, cache_keys, img_spans): (Vec<u32>, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>) =
+        if !job.images.is_empty() {
+            let mut encoded: Vec<(Arc<EncodedImage>, u32)> = Vec::with_capacity(job.images.len());
+            for img in &job.images {
+                let enc = eng.encode_image_raw(&img.bytes)?;
+                let tag = image_prefix_tag(&img.bytes);
+                encoded.push((enc, tag));
+            }
+            let extra: usize = encoded.iter().map(|(e, _)| e.n_tokens + 2).sum();
+            let mut exp = Vec::with_capacity(job.prompt_ids.len() + extra);
+            let mut keys = Vec::with_capacity(job.prompt_ids.len() + extra);
+            let mut spans = Vec::with_capacity(encoded.len());
+            let mut img_idx = 0usize;
+            for &tid in &job.prompt_ids {
+                if tid == TOK_PATCH && img_idx < encoded.len() {
+                    let (ref enc, tag) = encoded[img_idx];
+                    exp.push(TOK_IMAGE_START);
+                    keys.push(TOK_IMAGE_START);
+                    let s = exp.len();
+                    exp.resize(s + enc.n_tokens, TOK_PATCH);
+                    keys.resize(s + enc.n_tokens, tag);
+                    spans.push((s, enc.clone()));
+                    exp.push(TOK_IMAGE_END);
+                    keys.push(TOK_IMAGE_END);
+                    img_idx += 1;
+                } else {
+                    exp.push(tid);
+                    keys.push(tid);
+                }
+            }
+            anyhow::ensure!(
+                img_idx == encoded.len(),
+                "image placeholder mismatch: matched {img_idx} of {} images",
+                encoded.len()
+            );
+            (exp, keys, spans)
+        } else {
+            (job.prompt_ids.clone(), job.prompt_ids.clone(), Vec::new())
+        };
+
+    let prompt_len = expanded_ids.len();
     anyhow::ensure!(prompt_len > 0, "empty prompt");
     anyhow::ensure!(
         prompt_len + 16 <= eng.max_ctx,
@@ -168,16 +215,21 @@ fn run_single_job(
         eng.max_ctx
     );
 
-    // Exact KV prefix reuse: find longest common prefix with cached KV.
-    // For SWA-2048 ring buffer (cap=2592), rollback is exact if `rollback <= 512` (or full prefix hit).
+    // Exact KV prefix reuse: find longest common prefix with cached KV (text + hashed images).
     let mut common = 0usize;
     let max_cmp = cached_tokens.len().min(prompt_len);
-    while common < max_cmp && cached_tokens[common] == job.prompt_ids[common] {
+    while common < max_cmp && cached_tokens[common] == cache_keys[common] {
         common += 1;
     }
     // Always re-evaluate at least the final prompt token so we get fresh logits & anchor!
     if common == prompt_len {
         common = prompt_len.saturating_sub(1);
+    }
+    // Never split mid-image span if prefix boundary landed inside an image.
+    for (s, enc) in &img_spans {
+        if common > *s && common < s + enc.n_tokens {
+            common = *s;
+        }
     }
     let rollback = cached_tokens.len().saturating_sub(common);
     // SWA-2048 ring buffer cap is 4096 on Metal (2592 on CUDA), so rollback up to 512 is always
@@ -201,15 +253,20 @@ fn run_single_job(
         st.total_requests += 1;
     }
 
-    let suffix = &job.prompt_ids[prefix_used..];
+    let suffix = &expanded_ids[prefix_used..];
+    let has_suffix_img = img_spans
+        .iter()
+        .any(|(s, enc)| *s + enc.n_tokens > prefix_used);
     let t_pre0 = Instant::now();
-    let first = if eng.has_dflash2() {
+    let first = if has_suffix_img {
+        eng.prefill_multimodal_with_dflash(suffix, &img_spans)?
+    } else if eng.has_dflash2() {
         eng.prefill_with_dflash(suffix)?
     } else {
         eng.forward(suffix)?
     };
     let prefill_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
-    cached_tokens.extend_from_slice(suffix);
+    cached_tokens.extend_from_slice(&cache_keys[prefix_used..]);
     if burst_edit {
         suffix_drafter.on_prefill(cached_tokens.len());
     }
@@ -591,61 +648,227 @@ fn extract_text(v: &Value) -> String {
     }
 }
 
-fn parse_openai_messages(raw: &[Value]) -> Vec<ChatMessage> {
-    raw.iter()
-        .map(|m| {
-            let tool_calls: Vec<ToolCall> = m
-                .get("tool_calls")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .enumerate()
-                        .filter_map(|(i, tc)| {
-                            let f = tc.get("function")?;
-                            let name = f.get("name").and_then(|v| v.as_str())?.to_string();
-                            let id = tc
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("call_hist_{i}"));
-                            let arguments = match f.get("arguments") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => {
-                                    serde_json::to_string(other).unwrap_or_else(|_| "{}".into())
-                                }
-                                None => "{}".into(),
-                            };
-                            Some(ToolCall {
-                                id,
-                                name,
-                                arguments,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        "application/octet-stream"
+    }
+}
 
-            ChatMessage {
-                role: m
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("user")
-                    .to_string(),
-                content: m.get("content").map(extract_text).unwrap_or_default(),
-                reasoning_content: m
-                    .get("reasoning_content")
-                    .or_else(|| m.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                name: m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                tool_call_id: m
-                    .get("tool_call_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                tool_calls,
+fn decode_b64_image(data: &str, mime_type: &str) -> Result<ImageInput> {
+    let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+        .map_err(|e| anyhow::anyhow!("invalid base64 image: {e}"))?;
+    let mime = if mime_type.is_empty() {
+        sniff_image_mime(&bytes).to_string()
+    } else {
+        mime_type.to_string()
+    };
+    Ok(ImageInput {
+        bytes,
+        mime_type: mime,
+    })
+}
+
+fn decode_data_url(url: &str) -> Result<ImageInput> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let fetch = || -> Result<Vec<u8>> {
+            let out = std::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "20",
+                    "--max-filesize",
+                    "26214400",
+                    "--proto",
+                    "=http,https",
+                    "--",
+                    trimmed,
+                ])
+                .output()
+                .map_err(|e| anyhow::anyhow!("failed to invoke curl for image URL: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!("failed to fetch image URL {trimmed}: {}", err.trim());
             }
-        })
-        .collect()
+            if out.stdout.is_empty() {
+                anyhow::bail!("fetched empty image body from {trimmed}");
+            }
+            Ok(out.stdout)
+        };
+        let bytes = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(fetch)?
+        } else {
+            fetch()?
+        };
+        let mime_type = sniff_image_mime(&bytes).to_string();
+        return Ok(ImageInput { bytes, mime_type });
+    }
+
+    let rest = trimmed
+        .strip_prefix("data:")
+        .ok_or_else(|| anyhow::anyhow!("image URL must be a base64 data: URL or http(s):// URL"))?;
+    let (meta, data) = rest
+        .split_once(',')
+        .ok_or_else(|| anyhow::anyhow!("malformed data URL"))?;
+    let mime = meta.split(';').next().unwrap_or("image/png");
+    decode_b64_image(data, mime)
+}
+
+fn extract_content_and_images(
+    v: &Value,
+    vision_enabled: bool,
+    images: &mut Vec<ImageInput>,
+) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(s) = p.as_str() {
+                    out.push_str(s);
+                    continue;
+                }
+                let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+                match ptype {
+                    "text" | "input_text" | "output_text" => {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                    "image_url" | "input_image" | "image" => {
+                        if !vision_enabled {
+                            anyhow::bail!(
+                                "image inputs are not supported when vision encoder is not loaded"
+                            );
+                        }
+                        if let Some(url) = p
+                            .get("image_url")
+                            .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
+                            .or_else(|| p.get("url").and_then(Value::as_str))
+                            .or_else(|| p.get("image").and_then(Value::as_str))
+                        {
+                            images.push(decode_data_url(url)?);
+                            out.push_str(IMG_SENTINEL);
+                        } else if let Some(src) = p.get("source") {
+                            if let Some(url) = src.get("url").and_then(Value::as_str) {
+                                images.push(decode_data_url(url)?);
+                                out.push_str(IMG_SENTINEL);
+                            } else if let Some(data) = src.get("data").and_then(Value::as_str) {
+                                let media = src
+                                    .get("media_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("image/png");
+                                images.push(decode_b64_image(data, media)?);
+                                out.push_str(IMG_SENTINEL);
+                            } else {
+                                anyhow::bail!("image source missing url or base64 data");
+                            }
+                        } else if let Some(data) = p.get("data").and_then(Value::as_str) {
+                            let media = p
+                                .get("mimeType")
+                                .or_else(|| p.get("media_type"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png");
+                            images.push(decode_b64_image(data, media)?);
+                            out.push_str(IMG_SENTINEL);
+                        } else {
+                            anyhow::bail!("image_url missing url or base64 data");
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(String::new()),
+    }
+}
+
+fn parse_openai_messages(
+    raw: &[Value],
+    vision_enabled: bool,
+) -> Result<(Vec<ChatMessage>, Vec<ImageInput>)> {
+    let mut msgs = Vec::with_capacity(raw.len());
+    let mut images = Vec::new();
+    for m in raw {
+        let tool_calls: Vec<ToolCall> = m
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(i, tc)| {
+                        let f = tc.get("function")?;
+                        let name = f.get("name").and_then(|v| v.as_str())?.to_string();
+                        let id = tc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("call_hist_{i}"));
+                        let arguments = match f.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => {
+                                serde_json::to_string(other).unwrap_or_else(|_| "{}".into())
+                            }
+                            None => "{}".into(),
+                        };
+                        Some(ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let content = match m.get("content") {
+            Some(c) => extract_content_and_images(c, vision_enabled, &mut images)?,
+            None => String::new(),
+        };
+
+        let mut role = m
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .to_string();
+        if role == "developer" {
+            role = "system".into();
+        }
+        msgs.push(ChatMessage {
+            role,
+            content,
+            reasoning_content: m
+                .get("reasoning_content")
+                .or_else(|| m.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            name: m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            tool_call_id: m
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            tool_calls,
+        });
+    }
+    Ok((msgs, images))
 }
 
 fn parse_stop(v: Option<&Value>) -> Vec<String> {
@@ -740,7 +963,7 @@ async fn props(State(st): State<Arc<AppState>>) -> Response {
         "model_path": st.cfg.model_name,
         "model_alias": st.cfg.model_name,
         "role": "model",
-        "modalities": { "vision": false, "audio": false, "video": false },
+        "modalities": { "vision": st.cfg.has_vision, "audio": false, "video": false },
         "chat_template": "",
         "bos_token": "<|begin_of_text|>",
         "eos_token": "<|eot|>",
@@ -823,7 +1046,16 @@ async fn chat_completions(
     axum::Json(req): axum::Json<ChatReq>,
 ) -> Response {
     let model = req.model.unwrap_or_else(|| st.cfg.model_name.clone());
-    let msgs = parse_openai_messages(&req.messages);
+    let (msgs, images) = match parse_openai_messages(&req.messages, st.cfg.has_vision) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": {"message": format!("{e:#}")}})),
+            )
+                .into_response();
+        }
+    };
 
     let kw_no_think = req
         .chat_template_kwargs
@@ -881,6 +1113,7 @@ async fn chat_completions(
         .job_tx
         .send(GenJob {
             prompt_ids,
+            images,
             max_tokens,
             force_user_recipient,
             tool_schemas,
@@ -1158,7 +1391,17 @@ async fn anthropic_messages(
             });
         }
     }
-    msgs.extend(parse_openai_messages(&req.messages));
+    let (parsed_msgs, images) = match parse_openai_messages(&req.messages, st.cfg.has_vision) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": format!("{e:#}")}})),
+            )
+                .into_response();
+        }
+    };
+    msgs.extend(parsed_msgs);
 
     let no_think = match req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) {
         Some("disabled") => true,
@@ -1192,6 +1435,7 @@ async fn anthropic_messages(
         .job_tx
         .send(GenJob {
             prompt_ids,
+            images,
             max_tokens,
             force_user_recipient: no_think,
             tool_schemas: ToolParamSchemas::new(),
@@ -1377,8 +1621,8 @@ pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<(
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!(
-        "[mgx] serving {} on http://{} (ctx={}, dflash2={}, burst_edit={}, WebUI embedded at /)",
-        st.cfg.model_name, addr, st.cfg.ctx, st.cfg.has_dflash2, st.cfg.burst_edit
+        "[mgx] serving {} on http://{} (ctx={}, dflash2={}, vision={}, burst_edit={}, WebUI embedded at /)",
+        st.cfg.model_name, addr, st.cfg.ctx, st.cfg.has_dflash2, st.cfg.has_vision, st.cfg.burst_edit
     );
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     axum::serve(listener, app)

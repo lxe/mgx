@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/01_fq4_gemm.metal");
     println!("cargo:rerun-if-changed=shaders/02_attention.metal");
     println!("cargo:rerun-if-changed=shaders/03_dflash2.metal");
+    println!("cargo:rerun-if-changed=shaders/04_vision.metal");
 
     if env::var("CARGO_FEATURE_METAL").is_err() {
         return;

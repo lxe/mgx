@@ -171,6 +171,72 @@ struct DFlashState {
     id<MTLBuffer> scores     = nil; // shared [15, 16, 16] f32
 };
 
+struct VisionLayerBufs {
+    id<MTLBuffer> norm1_w = nil; // [1536] f32
+    id<MTLBuffer> norm1_b = nil; // [1536] f32
+    id<MTLBuffer> qkv_w   = nil; // [4608, 1536] bf16
+    id<MTLBuffer> qkv_b   = nil; // [4608] f32
+    id<MTLBuffer> proj_w  = nil; // [1536, 1536] bf16
+    id<MTLBuffer> proj_b  = nil; // [1536] f32
+    id<MTLBuffer> norm2_w = nil; // [1536] f32
+    id<MTLBuffer> norm2_b = nil; // [1536] f32
+    id<MTLBuffer> fc1_w   = nil; // [8960, 1536] bf16
+    id<MTLBuffer> fc1_b   = nil; // [8960] f32
+    id<MTLBuffer> fc2_w   = nil; // [1536, 8960] bf16
+    id<MTLBuffer> fc2_b   = nil; // [1536] f32
+};
+
+struct VisionState {
+    bool          ready = false;
+    MgxVisionDesc desc{};
+    std::vector<uint8_t> is_full_attn;
+    uint64_t      vram_bytes = 0;
+
+    id<MTLBuffer> patch_img_w = nil; // [1536, 608] bf16
+    id<MTLBuffer> pos_embed   = nil; // [1024, 1536] bf16
+    id<MTLBuffer> ln_pre_w    = nil; // [1536] f32
+    id<MTLBuffer> ln_pre_b    = nil; // [1536] f32
+    id<MTLBuffer> ln_post_w   = nil; // [1536] f32
+    id<MTLBuffer> ln_post_b   = nil; // [1536] f32
+    id<MTLBuffer> ad_fc1_w    = nil; // [4096, 6144] bf16
+    id<MTLBuffer> ad_fc2_w    = nil; // [4096, 4096] bf16
+    id<MTLBuffer> proj_w      = nil; // [6656, 4096] bf16
+    id<MTLBuffer> dummy_buf   = nil; // 64 bytes dummy for unused epilogue bindings
+    std::vector<VisionLayerBufs> layers;
+
+    // Reusable dynamic scratch (grown on demand, zero-filled on growth)
+    uint32_t cap_n_pad   = 0;
+    uint32_t cap_tok_pad = 0;
+    uint32_t cap_tiles   = 0;
+    id<MTLBuffer> patches_in  = nil; // shared [cap_n_pad, 608] bf16
+    id<MTLBuffer> interp_idx  = nil; // shared [cap_n_pad * 4] i32
+    id<MTLBuffer> interp_wt   = nil; // shared [cap_n_pad * 4] f32
+    id<MTLBuffer> win_idx     = nil; // shared [cap_n_pad] i32
+    id<MTLBuffer> rev_idx     = nil; // shared [cap_n_pad] i32
+    id<MTLBuffer> cos_sin     = nil; // shared [cap_n_pad * 192] f32
+    id<MTLBuffer> win_tiles   = nil; // shared [cap_tiles] MgxVisAttnTile
+    id<MTLBuffer> full_tiles  = nil; // shared [cap_tiles] MgxVisAttnTile
+    id<MTLBuffer> patch_out   = nil; // [cap_n_pad, 1536] bf16
+    id<MTLBuffer> x           = nil; // [cap_n_pad, 1536] bf16
+    id<MTLBuffer> x_norm      = nil; // [cap_n_pad, 1536] bf16
+    id<MTLBuffer> qkv         = nil; // [cap_n_pad, 4608] bf16
+    id<MTLBuffer> q_h         = nil; // [16, cap_n_pad, 96] bf16
+    id<MTLBuffer> k_h         = nil; // [16, cap_n_pad, 96] bf16
+    id<MTLBuffer> v_h         = nil; // [16, cap_n_pad, 96] bf16
+    id<MTLBuffer> attn_out    = nil; // [cap_n_pad, 1536] bf16
+    id<MTLBuffer> ff_mid      = nil; // [cap_n_pad, 8960] bf16
+    id<MTLBuffer> shuffle_out = nil; // [cap_tok_pad, 6144] bf16
+    id<MTLBuffer> ad_h1       = nil; // [cap_tok_pad, 4096] bf16
+    id<MTLBuffer> ad_h2       = nil; // [cap_tok_pad, 4096] bf16
+    id<MTLBuffer> emb_out     = nil; // shared [cap_tok_pad, 6656] bf16
+};
+
+struct VisGemmParams { uint32_t M, N, K, epilogue; };
+struct VisPreParams  { uint32_t N, D; float eps; uint32_t pad; };
+struct VisRopeParams { uint32_t N, N_pad, n_heads, hd; };
+struct VisAttnParams { uint32_t N_pad, n_heads; float scale; uint32_t n_tiles; };
+struct VisShuffleParams { uint32_t grid_h, grid_w, D; float eps; };
+
 struct Engine {
     MetalCtx      mtl;
     MgxTargetDesc desc{};
@@ -210,6 +276,7 @@ struct Engine {
     id<MTLBuffer> tap_buf     = nil; // [512, 5*H] bf16
 
     DFlashState df;
+    VisionState vis;
 
     inline void encode_fq4_linear(
         __unsafe_unretained id<MTLComputeCommandEncoder> enc,
@@ -1645,6 +1712,462 @@ int mgx_metal_dflash_draft(
 
     std::memcpy(out_cand_ids, [df.cand_i contents], DFLASH_SLOTS * DFLASH_TOPK * 4u);
     std::memcpy(out_scores,   [df.scores contents], DFLASH_SLOTS * DFLASH_TOPK * DFLASH_TOPK * 4u);
+    return 0;
+}
+
+// ========================== Vision Tower (Metal 4.1 NAX) ==========================
+
+static void ensure_vision_scratch(Engine& e, uint32_t n_pad, uint32_t tok_pad, uint32_t n_tiles) {
+    auto& v = e.vis;
+    const size_t D  = size_t(v.desc.hidden_size);           // 1536
+    const size_t I  = size_t(v.desc.intermediate_size);     // 8960
+    const size_t OH = size_t(v.desc.out_hidden_size);       // 6144
+    const size_t PH = size_t(v.desc.projector_hidden_size); // 4096
+    const size_t TH = size_t(v.desc.text_hidden_size);      // 6656
+
+    bool zero_priv = false;
+    std::vector<id<MTLBuffer>> to_zero;
+    auto alloc_priv_z = [&](size_t bytes) -> id<MTLBuffer> {
+        id<MTLBuffer> b = [e.mtl.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        to_zero.push_back(b);
+        return b;
+    };
+    auto alloc_sh = [&](size_t bytes) -> id<MTLBuffer> {
+        return [e.mtl.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    };
+
+    if (n_pad > v.cap_n_pad) {
+        v.cap_n_pad   = n_pad;
+        v.patches_in  = alloc_sh(size_t(n_pad) * 608u * 2u);
+        v.interp_idx  = alloc_sh(size_t(n_pad) * 4u * 4u);
+        v.interp_wt   = alloc_sh(size_t(n_pad) * 4u * 4u);
+        v.win_idx     = alloc_sh(size_t(n_pad) * 4u);
+        v.rev_idx     = alloc_sh(size_t(n_pad) * 4u);
+        v.cos_sin     = alloc_sh(size_t(n_pad) * 192u * 4u);
+        v.patch_out   = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.x           = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.x_norm      = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.qkv         = alloc_priv_z(size_t(n_pad) * 3u * D * 2u);
+        v.q_h         = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.k_h         = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.v_h         = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.attn_out    = alloc_priv_z(size_t(n_pad) * D * 2u);
+        v.ff_mid      = alloc_priv_z(size_t(n_pad) * I * 2u);
+        zero_priv = true;
+    }
+    if (tok_pad > v.cap_tok_pad) {
+        v.cap_tok_pad = tok_pad;
+        v.shuffle_out = alloc_priv_z(size_t(tok_pad) * OH * 2u);
+        v.ad_h1       = alloc_priv_z(size_t(tok_pad) * PH * 2u);
+        v.ad_h2       = alloc_priv_z(size_t(tok_pad) * PH * 2u);
+        v.emb_out     = alloc_sh(size_t(tok_pad) * TH * 2u);
+        zero_priv = true;
+    }
+    if (n_tiles > v.cap_tiles) {
+        v.cap_tiles  = n_tiles;
+        v.win_tiles  = alloc_sh(size_t(n_tiles) * sizeof(MgxVisAttnTile));
+        v.full_tiles = alloc_sh(size_t(n_tiles) * sizeof(MgxVisAttnTile));
+    }
+    if (zero_priv) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> zcb = [e.mtl.queue commandBuffer];
+            id<MTLBlitCommandEncoder> zbl = [zcb blitCommandEncoder];
+            for (id<MTLBuffer> b : to_zero) {
+                [zbl fillBuffer:b range:NSMakeRange(0, [b length]) value:0];
+            }
+            [zbl endEncoding];
+            [zcb commit];
+            [zcb waitUntilCompleted];
+        }
+    }
+}
+
+int mgx_metal_vision_init(
+    MgxMetalHandle* h,
+    const MgxVisionDesc* desc,
+    const uint16_t* patch_img_bf16,
+    const uint16_t* pos_embed_bf16,
+    const float*    ln_pre_w,
+    const float*    ln_pre_b,
+    const float*    ln_post_w,
+    const float*    ln_post_b,
+    const uint16_t* adapter_fc1_bf16,
+    const uint16_t* adapter_fc2_bf16,
+    const uint16_t* proj_bf16
+) {
+    auto& e = h->eng;
+    auto& v = e.vis;
+    v.desc = *desc;
+    v.is_full_attn.assign(desc->is_full_attn, desc->is_full_attn + desc->num_hidden_layers);
+    v.layers.resize(desc->num_hidden_layers);
+
+    const size_t D  = size_t(desc->hidden_size);
+    const size_t OH = size_t(desc->out_hidden_size);
+    const size_t PH = size_t(desc->projector_hidden_size);
+    const size_t TH = size_t(desc->text_hidden_size);
+
+    v.patch_img_w = e.mtl.upload_private_ro(patch_img_bf16, D * 608u * 2u);
+    v.pos_embed   = e.mtl.upload_private_ro(pos_embed_bf16, 1024u * D * 2u);
+    v.ln_pre_w    = e.mtl.upload_private_ro(ln_pre_w,  D * 4u);
+    v.ln_pre_b    = e.mtl.upload_private_ro(ln_pre_b,  D * 4u);
+    v.ln_post_w   = e.mtl.upload_private_ro(ln_post_w, D * 4u);
+    v.ln_post_b   = e.mtl.upload_private_ro(ln_post_b, D * 4u);
+    v.ad_fc1_w    = e.mtl.upload_private_ro(adapter_fc1_bf16, PH * OH * 2u);
+    v.ad_fc2_w    = e.mtl.upload_private_ro(adapter_fc2_bf16, PH * PH * 2u);
+    v.proj_w      = e.mtl.upload_private_ro(proj_bf16,        TH * PH * 2u);
+    v.dummy_buf   = e.mtl.alloc_private_rw(64u);
+
+    v.vram_bytes = (D * 608u + 1024u * D + PH * OH + PH * PH + TH * PH) * 2u + 4u * D * 4u;
+    v.ready = true;
+    return 0;
+}
+
+int mgx_metal_vision_set_layer(
+    MgxMetalHandle* h,
+    int32_t layer,
+    const float*    norm1_w,
+    const float*    norm1_b,
+    const uint16_t* qkv_bf16,
+    const float*    qkv_b,
+    const uint16_t* proj_bf16,
+    const float*    proj_b,
+    const float*    norm2_w,
+    const float*    norm2_b,
+    const uint16_t* fc1_bf16,
+    const float*    fc1_b,
+    const uint16_t* fc2_bf16,
+    const float*    fc2_b
+) {
+    auto& e = h->eng;
+    auto& v = e.vis;
+    auto& vl = v.layers[layer];
+    const size_t D = size_t(v.desc.hidden_size);
+    const size_t I = size_t(v.desc.intermediate_size);
+
+    vl.norm1_w = e.mtl.upload_private_ro(norm1_w,   D * 4u);
+    vl.norm1_b = e.mtl.upload_private_ro(norm1_b,   D * 4u);
+    vl.qkv_w   = e.mtl.upload_private_ro(qkv_bf16,  3u * D * D * 2u);
+    vl.qkv_b   = e.mtl.upload_private_ro(qkv_b,     3u * D * 4u);
+    vl.proj_w  = e.mtl.upload_private_ro(proj_bf16, D * D * 2u);
+    vl.proj_b  = e.mtl.upload_private_ro(proj_b,    D * 4u);
+    vl.norm2_w = e.mtl.upload_private_ro(norm2_w,   D * 4u);
+    vl.norm2_b = e.mtl.upload_private_ro(norm2_b,   D * 4u);
+    vl.fc1_w   = e.mtl.upload_private_ro(fc1_bf16,  I * D * 2u);
+    vl.fc1_b   = e.mtl.upload_private_ro(fc1_b,     I * 4u);
+    vl.fc2_w   = e.mtl.upload_private_ro(fc2_bf16,  D * I * 2u);
+    vl.fc2_b   = e.mtl.upload_private_ro(fc2_b,     D * 4u);
+
+    v.vram_bytes += (4u * D * D + 2u * I * D) * 2u + (9u * D + I) * 4u;
+    return 0;
+}
+
+uint64_t mgx_metal_vision_vram_bytes(const MgxMetalHandle* h) {
+    return h->eng.vis.vram_bytes;
+}
+
+int mgx_metal_vision_encode(
+    MgxMetalHandle* h,
+    const uint16_t*       patches_bf16,
+    int32_t               grid_h,
+    int32_t               grid_w,
+    const int32_t*        interp_idx,
+    const float*          interp_wt,
+    const int32_t*        win_idx,
+    const int32_t*        rev_idx,
+    const float*          cos_sin,
+    const MgxVisAttnTile* win_tiles,
+    int32_t               n_win_tiles,
+    const MgxVisAttnTile* full_tiles,
+    int32_t               n_full_tiles,
+    uint16_t*             out_embeds_bf16,
+    double*               out_ms
+) {
+    auto& e = h->eng;
+    auto& v = e.vis;
+    if (!v.ready) return -1;
+
+    const uint32_t N       = uint32_t(grid_h * grid_w);
+    const uint32_t N_pad   = (N + 127u) & ~127u;
+    const uint32_t N_tok   = uint32_t((grid_h / 2) * (grid_w / 2));
+    const uint32_t tok_pad = (N_tok + 127u) & ~127u;
+    const uint32_t max_t   = std::max(uint32_t(n_win_tiles), uint32_t(n_full_tiles));
+    ensure_vision_scratch(e, N_pad, tok_pad, max_t);
+
+    std::memcpy([v.patches_in contents], patches_bf16, size_t(N_pad) * 608u * 2u);
+    std::memcpy([v.interp_idx contents], interp_idx,   size_t(N) * 4u * 4u);
+    std::memcpy([v.interp_wt  contents], interp_wt,    size_t(N) * 4u * 4u);
+    std::memcpy([v.win_idx    contents], win_idx,      size_t(N) * 4u);
+    std::memcpy([v.rev_idx    contents], rev_idx,      size_t(N) * 4u);
+    std::memcpy([v.cos_sin    contents], cos_sin,      size_t(N) * 192u * 4u);
+    std::memcpy([v.win_tiles  contents], win_tiles,    size_t(n_win_tiles) * sizeof(MgxVisAttnTile));
+    std::memcpy([v.full_tiles contents], full_tiles,   size_t(n_full_tiles) * sizeof(MgxVisAttnTile));
+
+    const uint32_t D  = uint32_t(v.desc.hidden_size);           // 1536
+    const uint32_t I  = uint32_t(v.desc.intermediate_size);     // 8960
+    const uint32_t OH = uint32_t(v.desc.out_hidden_size);       // 6144
+    const uint32_t PH = uint32_t(v.desc.projector_hidden_size); // 4096
+    const uint32_t TH = uint32_t(v.desc.text_hidden_size);      // 6656
+    const float    attn_scale = 1.0f / std::sqrt(float(v.desc.head_dim));
+
+    auto disp_gemm = [&](__unsafe_unretained id<MTLComputeCommandEncoder> enc,
+                         __unsafe_unretained id<MTLBuffer> A,
+                         __unsafe_unretained id<MTLBuffer> B,
+                         __unsafe_unretained id<MTLBuffer> bias,
+                         __unsafe_unretained id<MTLBuffer> res,
+                         __unsafe_unretained id<MTLBuffer> Y,
+                         uint32_t M_live, uint32_t N_out, uint32_t K_in, uint32_t epi) {
+        VisGemmParams gp{M_live, N_out, K_in, epi};
+        e.mtl.set_pso(enc, PSO_VIS_BF16_GEMM_NAX_64x64);
+        e.mtl.set_buf(enc, A,    0, 0);
+        e.mtl.set_buf(enc, B,    0, 1);
+        e.mtl.set_buf(enc, bias ? bias : v.dummy_buf, 0, 2);
+        e.mtl.set_buf(enc, res  ? res  : v.dummy_buf, 0, 3);
+        e.mtl.set_buf(enc, Y,    0, 4);
+        e.mtl.set_bytes(enc, &gp, sizeof(gp), 5);
+        e.mtl.disp_tg(enc, MTLSizeMake(N_out / 128u, (M_live + 127u) / 128u, 1), MTLSizeMake(256, 1, 1));
+    };
+
+    double gpu_ms = 0.0;
+    const bool prof = (std::getenv("MGX_PROFILE_VISION") != nullptr);
+    if (prof) {
+        double ts[11] = {};
+        auto tm = [&](int idx, auto&& fn) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [e.mtl.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                fn(enc);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                ts[idx] += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            }
+        };
+        tm(0, [&](id<MTLComputeCommandEncoder> enc) {
+            disp_gemm(enc, v.patches_in, v.patch_img_w, nil, nil, v.patch_out, N, D, 608u, 0u);
+            e.mtl.barrier(enc);
+            VisPreParams pp{N, D, v.desc.layer_norm_eps, 0u};
+            e.mtl.set_pso(enc, PSO_VIS_ADD_POS_LN_PRE_WIN);
+            e.mtl.set_buf(enc, v.patch_out, 0, 0); e.mtl.set_buf(enc, v.pos_embed, 0, 1);
+            e.mtl.set_buf(enc, v.interp_idx, 0, 2); e.mtl.set_buf(enc, v.interp_wt, 0, 3);
+            e.mtl.set_buf(enc, v.win_idx, 0, 4); e.mtl.set_buf(enc, v.ln_pre_w, 0, 5);
+            e.mtl.set_buf(enc, v.ln_pre_b, 0, 6); e.mtl.set_buf(enc, v.x, 0, 7);
+            e.mtl.set_bytes(enc, &pp, sizeof(pp), 8);
+            e.mtl.disp_tg(enc, MTLSizeMake(N, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+        VisPreParams lnp{N, D, v.desc.layer_norm_eps, 0u};
+        VisRopeParams rp{N, N_pad, uint32_t(v.desc.num_attention_heads), uint32_t(v.desc.head_dim)};
+        for (int l = 0; l < v.desc.num_hidden_layers; ++l) {
+            const auto& vl = v.layers[l];
+            tm(1, [&](id<MTLComputeCommandEncoder> enc) {
+                e.mtl.set_pso(enc, PSO_VIS_LAYERNORM_BF16);
+                e.mtl.set_buf(enc, v.x, 0, 0); e.mtl.set_buf(enc, vl.norm1_w, 0, 1);
+                e.mtl.set_buf(enc, vl.norm1_b, 0, 2); e.mtl.set_buf(enc, v.x_norm, 0, 3);
+                e.mtl.set_bytes(enc, &lnp, sizeof(lnp), 4);
+                e.mtl.disp_tg(enc, MTLSizeMake(N, 1, 1), MTLSizeMake(128, 1, 1));
+            });
+            tm(2, [&](id<MTLComputeCommandEncoder> enc) {
+                disp_gemm(enc, v.x_norm, vl.qkv_w, vl.qkv_b, nil, v.qkv, N, 3u * D, D, 1u);
+            });
+            tm(3, [&](id<MTLComputeCommandEncoder> enc) {
+                e.mtl.set_pso(enc, PSO_VIS_QKV_ROPE_TRANSPOSE);
+                e.mtl.set_buf(enc, v.qkv, 0, 0); e.mtl.set_buf(enc, v.cos_sin, 0, 1);
+                e.mtl.set_buf(enc, v.q_h, 0, 2); e.mtl.set_buf(enc, v.k_h, 0, 3);
+                e.mtl.set_buf(enc, v.v_h, 0, 4); e.mtl.set_bytes(enc, &rp, sizeof(rp), 5);
+                e.mtl.disp_tg(enc, MTLSizeMake(N_pad, 1, 1), MTLSizeMake(192, 1, 1));
+            });
+            bool is_full = (v.is_full_attn[l] != 0);
+            uint32_t nt = is_full ? uint32_t(n_full_tiles) : uint32_t(n_win_tiles);
+            VisAttnParams ap{N_pad, uint32_t(v.desc.num_attention_heads), attn_scale, nt};
+            tm(is_full ? 5 : 4, [&](id<MTLComputeCommandEncoder> enc) {
+                e.mtl.set_pso(enc, PSO_VIS_ATTN_NAX_HD96);
+                e.mtl.set_buf(enc, v.q_h, 0, 0); e.mtl.set_buf(enc, v.k_h, 0, 1);
+                e.mtl.set_buf(enc, v.v_h, 0, 2);
+                e.mtl.set_buf(enc, is_full ? v.full_tiles : v.win_tiles, 0, 3);
+                e.mtl.set_buf(enc, v.attn_out, 0, 4); e.mtl.set_bytes(enc, &ap, sizeof(ap), 5);
+                e.mtl.disp_tg(enc, MTLSizeMake(nt, uint32_t(v.desc.num_attention_heads), 1), MTLSizeMake(256, 1, 1));
+            });
+            tm(6, [&](id<MTLComputeCommandEncoder> enc) {
+                disp_gemm(enc, v.attn_out, vl.proj_w, vl.proj_b, v.x, v.x, N, D, D, 2u);
+            });
+            tm(1, [&](id<MTLComputeCommandEncoder> enc) {
+                e.mtl.set_pso(enc, PSO_VIS_LAYERNORM_BF16);
+                e.mtl.set_buf(enc, v.x, 0, 0); e.mtl.set_buf(enc, vl.norm2_w, 0, 1);
+                e.mtl.set_buf(enc, vl.norm2_b, 0, 2); e.mtl.set_buf(enc, v.x_norm, 0, 3);
+                e.mtl.set_bytes(enc, &lnp, sizeof(lnp), 4);
+                e.mtl.disp_tg(enc, MTLSizeMake(N, 1, 1), MTLSizeMake(128, 1, 1));
+            });
+            tm(7, [&](id<MTLComputeCommandEncoder> enc) {
+                disp_gemm(enc, v.x_norm, vl.fc1_w, vl.fc1_b, nil, v.ff_mid, N, I, D, 3u);
+            });
+            tm(8, [&](id<MTLComputeCommandEncoder> enc) {
+                disp_gemm(enc, v.ff_mid, vl.fc2_w, vl.fc2_b, v.x, v.x, N, D, I, 2u);
+            });
+        }
+        tm(9, [&](id<MTLComputeCommandEncoder> enc) {
+            VisShuffleParams sp{uint32_t(grid_h), uint32_t(grid_w), D, v.desc.layer_norm_eps};
+            e.mtl.set_pso(enc, PSO_VIS_REV_LN_POST_SHUFFLE);
+            e.mtl.set_buf(enc, v.x, 0, 0); e.mtl.set_buf(enc, v.rev_idx, 0, 1);
+            e.mtl.set_buf(enc, v.ln_post_w, 0, 2); e.mtl.set_buf(enc, v.ln_post_b, 0, 3);
+            e.mtl.set_buf(enc, v.shuffle_out, 0, 4); e.mtl.set_bytes(enc, &sp, sizeof(sp), 5);
+            e.mtl.disp_tg(enc, MTLSizeMake(N_tok, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+        tm(10, [&](id<MTLComputeCommandEncoder> enc) {
+            disp_gemm(enc, v.shuffle_out, v.ad_fc1_w, nil, nil, v.ad_h1, N_tok, PH, OH, 4u);
+            e.mtl.barrier(enc);
+            disp_gemm(enc, v.ad_h1, v.ad_fc2_w, nil, nil, v.ad_h2, N_tok, PH, PH, 4u);
+            e.mtl.barrier(enc);
+            disp_gemm(enc, v.ad_h2, v.proj_w, nil, nil, v.emb_out, N_tok, TH, PH, 0u);
+            e.mtl.barrier(enc);
+            NormParams np{TH, N_tok, v.desc.text_rms_norm_eps, 0.0f, 0u, 0u};
+            e.mtl.set_pso(enc, PSO_EMBED_NORM_BF16);
+            e.mtl.set_buf(enc, v.emb_out, 0, 0); e.mtl.set_bytes(enc, &np, sizeof(np), 1);
+            e.mtl.disp_tg(enc, MTLSizeMake(N_tok, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+        double sum_ms = 0; for (int i = 0; i < 11; ++i) sum_ms += ts[i];
+        std::fprintf(stderr,
+            "--- Vision Profile (grid=%dx%d, N=%u, tok=%u) ---\n"
+            "  patch+pre=%.2f ln(100x)=%.2f qkv=%.2f rope=%.2f win_attn(37x)=%.2f full_attn(13x)=%.2f "
+            "out_proj=%.2f fc1=%.2f fc2=%.2f shuffle=%.2f adapter+proj=%.2f | SUM=%.2f ms\n",
+            grid_h, grid_w, N, N_tok, ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], sum_ms);
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [e.mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        // 1. Folded image PatchEmbed: [N, 608] x [1536, 608]^T -> patch_out [N, 1536]
+        disp_gemm(enc, v.patches_in, v.patch_img_w, nil, nil, v.patch_out, N, D, 608u, 0u);
+        e.mtl.barrier(enc);
+
+        // 2. Fused PosEmbed + ln_pre + Window Permutation -> x [N, 1536]
+        {
+            VisPreParams pp{N, D, v.desc.layer_norm_eps, 0u};
+            e.mtl.set_pso(enc, PSO_VIS_ADD_POS_LN_PRE_WIN);
+            e.mtl.set_buf(enc, v.patch_out,  0, 0);
+            e.mtl.set_buf(enc, v.pos_embed,  0, 1);
+            e.mtl.set_buf(enc, v.interp_idx, 0, 2);
+            e.mtl.set_buf(enc, v.interp_wt,  0, 3);
+            e.mtl.set_buf(enc, v.win_idx,    0, 4);
+            e.mtl.set_buf(enc, v.ln_pre_w,   0, 5);
+            e.mtl.set_buf(enc, v.ln_pre_b,   0, 6);
+            e.mtl.set_buf(enc, v.x,          0, 7);
+            e.mtl.set_bytes(enc, &pp, sizeof(pp), 8);
+            e.mtl.disp_tg(enc, MTLSizeMake(N, 1, 1), MTLSizeMake(256, 1, 1));
+            e.mtl.barrier(enc);
+        }
+
+        // 3. All 50 ViT-G/14 layers!
+        VisPreParams lnp{N, D, v.desc.layer_norm_eps, 0u};
+        VisRopeParams rp{N, N_pad, uint32_t(v.desc.num_attention_heads), uint32_t(v.desc.head_dim)};
+
+        for (int l = 0; l < v.desc.num_hidden_layers; ++l) {
+            const auto& vl = v.layers[l];
+
+            // norm1(x) -> x_norm
+            e.mtl.set_pso(enc, PSO_VIS_LAYERNORM_BF16);
+            e.mtl.set_buf(enc, v.x,        0, 0);
+            e.mtl.set_buf(enc, vl.norm1_w, 0, 1);
+            e.mtl.set_buf(enc, vl.norm1_b, 0, 2);
+            e.mtl.set_buf(enc, v.x_norm,   0, 3);
+            e.mtl.set_bytes(enc, &lnp, sizeof(lnp), 4);
+            e.mtl.disp_tg(enc, MTLSizeMake(N, 1, 1), MTLSizeMake(128, 1, 1));
+            e.mtl.barrier(enc);
+
+            // Fused QKV: x_norm [N, 1536] x qkv_w [4608, 1536]^T + qkv_b -> qkv
+            disp_gemm(enc, v.x_norm, vl.qkv_w, vl.qkv_b, nil, v.qkv, N, 3u * D, D, 1u);
+            e.mtl.barrier(enc);
+
+            // Fused Split + 2D Axial RoPE + Head-Major Transpose + Tail Zeroing
+            e.mtl.set_pso(enc, PSO_VIS_QKV_ROPE_TRANSPOSE);
+            e.mtl.set_buf(enc, v.qkv,     0, 0);
+            e.mtl.set_buf(enc, v.cos_sin, 0, 1);
+            e.mtl.set_buf(enc, v.q_h,     0, 2);
+            e.mtl.set_buf(enc, v.k_h,     0, 3);
+            e.mtl.set_buf(enc, v.v_h,     0, 4);
+            e.mtl.set_bytes(enc, &rp, sizeof(rp), 5);
+            e.mtl.disp_tg(enc, MTLSizeMake(N_pad, 1, 1), MTLSizeMake(192, 1, 1));
+            e.mtl.barrier(enc);
+
+            // Zero-SMEM-KV NAX Bidirectional FlashAttention (window or full) -> attn_out [N, 1536]
+            bool is_full = (v.is_full_attn[l] != 0);
+            uint32_t nt = is_full ? uint32_t(n_full_tiles) : uint32_t(n_win_tiles);
+            VisAttnParams ap{N_pad, uint32_t(v.desc.num_attention_heads), attn_scale, nt};
+            e.mtl.set_pso(enc, PSO_VIS_ATTN_NAX_HD96);
+            e.mtl.set_buf(enc, v.q_h, 0, 0);
+            e.mtl.set_buf(enc, v.k_h, 0, 1);
+            e.mtl.set_buf(enc, v.v_h, 0, 2);
+            e.mtl.set_buf(enc, is_full ? v.full_tiles : v.win_tiles, 0, 3);
+            e.mtl.set_buf(enc, v.attn_out, 0, 4);
+            e.mtl.set_bytes(enc, &ap, sizeof(ap), 5);
+            e.mtl.disp_tg(enc, MTLSizeMake(nt, uint32_t(v.desc.num_attention_heads), 1), MTLSizeMake(256, 1, 1));
+            e.mtl.barrier(enc);
+
+            // Fused Out-Proj + bias + residual: x = x + attn_out @ proj_w^T + proj_b
+            disp_gemm(enc, v.attn_out, vl.proj_w, vl.proj_b, v.x, v.x, N, D, D, 2u);
+            e.mtl.barrier(enc);
+
+            // norm2(x) -> x_norm
+            e.mtl.set_pso(enc, PSO_VIS_LAYERNORM_BF16);
+            e.mtl.set_buf(enc, v.x,        0, 0);
+            e.mtl.set_buf(enc, vl.norm2_w, 0, 1);
+            e.mtl.set_buf(enc, vl.norm2_b, 0, 2);
+            e.mtl.set_buf(enc, v.x_norm,   0, 3);
+            e.mtl.set_bytes(enc, &lnp, sizeof(lnp), 4);
+            e.mtl.disp_tg(enc, MTLSizeMake(N, 1, 1), MTLSizeMake(128, 1, 1));
+            e.mtl.barrier(enc);
+
+            // Fused MLP fc1 + bias + exact GELU -> ff_mid [N, 8960]
+            disp_gemm(enc, v.x_norm, vl.fc1_w, vl.fc1_b, nil, v.ff_mid, N, I, D, 3u);
+            e.mtl.barrier(enc);
+
+            // Fused MLP fc2 + bias + residual: x = x + ff_mid @ fc2_w^T + fc2_b
+            disp_gemm(enc, v.ff_mid, vl.fc2_w, vl.fc2_b, v.x, v.x, N, D, I, 2u);
+            e.mtl.barrier(enc);
+        }
+
+        // 4. Fused Reverse Permute + ln_post + Channel-Major 2x2 Pixel Shuffle -> shuffle_out [N_tok, 6144]
+        {
+            VisShuffleParams sp{uint32_t(grid_h), uint32_t(grid_w), D, v.desc.layer_norm_eps};
+            e.mtl.set_pso(enc, PSO_VIS_REV_LN_POST_SHUFFLE);
+            e.mtl.set_buf(enc, v.x,           0, 0);
+            e.mtl.set_buf(enc, v.rev_idx,     0, 1);
+            e.mtl.set_buf(enc, v.ln_post_w,   0, 2);
+            e.mtl.set_buf(enc, v.ln_post_b,   0, 3);
+            e.mtl.set_buf(enc, v.shuffle_out, 0, 4);
+            e.mtl.set_bytes(enc, &sp, sizeof(sp), 5);
+            e.mtl.disp_tg(enc, MTLSizeMake(N_tok, 1, 1), MTLSizeMake(256, 1, 1));
+            e.mtl.barrier(enc);
+        }
+
+        // 5. Vision Adapter: gelu(fc2(gelu(fc1(x)))) + Vision Projection -> emb_out [N_tok, 6656]
+        disp_gemm(enc, v.shuffle_out, v.ad_fc1_w, nil, nil, v.ad_h1,   N_tok, PH, OH, 4u);
+        e.mtl.barrier(enc);
+        disp_gemm(enc, v.ad_h1,       v.ad_fc2_w, nil, nil, v.ad_h2,   N_tok, PH, PH, 4u);
+        e.mtl.barrier(enc);
+        disp_gemm(enc, v.ad_h2,       v.proj_w,   nil, nil, v.emb_out, N_tok, TH, PH, 0u);
+        e.mtl.barrier(enc);
+
+        // 6. perception_emb_norm (weight-less RMSNorm eps=1e-5 in-place on emb_out!)
+        {
+            NormParams np{TH, N_tok, v.desc.text_rms_norm_eps, 0.0f, 0u, 0u};
+            e.mtl.set_pso(enc, PSO_EMBED_NORM_BF16);
+            e.mtl.set_buf(enc, v.emb_out, 0, 0);
+            e.mtl.set_bytes(enc, &np, sizeof(np), 1);
+            e.mtl.disp_tg(enc, MTLSizeMake(N_tok, 1, 1), MTLSizeMake(256, 1, 1));
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            std::fprintf(stderr, "[mgx-metal] vision encode CB error: %s\n",
+                         [[[cb error] localizedDescription] UTF8String]);
+            return -1;
+        }
+        gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+    }
+
+    std::memcpy(out_embeds_bf16, [v.emb_out contents], size_t(N_tok) * TH * 2u);
+    if (out_ms) *out_ms = gpu_ms;
     return 0;
 }
 

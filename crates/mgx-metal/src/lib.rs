@@ -5,10 +5,16 @@
 //! SuffixDrafterV5, and wide BurstEdit) to run natively on Apple M5 Ultra with zero duplication!
 
 use anyhow::{bail, Result};
+use mgx_core::vision::{
+    compute_vision_geometry, hash_image_bytes, preprocess_image_bytes, EncodedImage, VisAttnTile,
+    VIS_MAX_IMAGE_TOKENS,
+};
 use mgx_core::{DType, HostEmbedTable, MgxFile, MuseGlimmerConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
+use std::sync::{Arc, Mutex};
 
 pub const DFLASH_BLOCK_SIZE: usize = 16;
 pub const DFLASH_NUM_SLOTS: usize = 15;
@@ -283,6 +289,68 @@ mod ffi {
             out_cand_ids: *mut i32,
             out_scores: *mut f32,
         ) -> i32;
+        pub fn mgx_metal_vision_init(
+            h: *mut MgxMetalHandle,
+            desc: *const MgxVisionDesc,
+            patch_img_bf16: *const u16,
+            pos_embed_bf16: *const u16,
+            ln_pre_w: *const f32,
+            ln_pre_b: *const f32,
+            ln_post_w: *const f32,
+            ln_post_b: *const f32,
+            adapter_fc1_bf16: *const u16,
+            adapter_fc2_bf16: *const u16,
+            proj_bf16: *const u16,
+        ) -> i32;
+        pub fn mgx_metal_vision_set_layer(
+            h: *mut MgxMetalHandle,
+            layer: i32,
+            norm1_w: *const f32,
+            norm1_b: *const f32,
+            qkv_bf16: *const u16,
+            qkv_b: *const f32,
+            proj_bf16: *const u16,
+            proj_b: *const f32,
+            norm2_w: *const f32,
+            norm2_b: *const f32,
+            fc1_bf16: *const u16,
+            fc1_b: *const f32,
+            fc2_bf16: *const u16,
+            fc2_b: *const f32,
+        ) -> i32;
+        pub fn mgx_metal_vision_vram_bytes(h: *const MgxMetalHandle) -> u64;
+        pub fn mgx_metal_vision_encode(
+            h: *mut MgxMetalHandle,
+            patches_bf16: *const u16,
+            grid_h: i32,
+            grid_w: i32,
+            interp_idx: *const i32,
+            interp_wt: *const f32,
+            win_idx: *const i32,
+            rev_idx: *const i32,
+            cos_sin: *const f32,
+            win_tiles: *const super::VisAttnTile,
+            n_win_tiles: i32,
+            full_tiles: *const super::VisAttnTile,
+            n_full_tiles: i32,
+            out_embeds_bf16: *mut u16,
+            out_ms: *mut f64,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct MgxVisionDesc {
+        pub hidden_size: i32,
+        pub intermediate_size: i32,
+        pub num_hidden_layers: i32,
+        pub num_attention_heads: i32,
+        pub head_dim: i32,
+        pub out_hidden_size: i32,
+        pub projector_hidden_size: i32,
+        pub text_hidden_size: i32,
+        pub layer_norm_eps: f32,
+        pub text_rms_norm_eps: f32,
+        pub is_full_attn: *const u8,
     }
 }
 
@@ -374,6 +442,8 @@ pub struct MgxEngine {
     emb_stage: Vec<u16>,
     handle: *mut ffi::MgxMetalHandle,
     has_dflash: bool,
+    has_vision: bool,
+    vision_cache: Mutex<VecDeque<(u64, usize, Arc<EncodedImage>)>>,
     spec_committed_block_start: Option<usize>,
 }
 
@@ -404,6 +474,8 @@ impl MgxEngine {
             include_str!("../shaders/02_attention.metal"),
             "\n",
             include_str!("../shaders/03_dflash2.metal"),
+            "\n",
+            include_str!("../shaders/04_vision.metal"),
             "\n",
         );
         let c_shader = CString::new(shader_src)?;
@@ -576,8 +648,196 @@ impl MgxEngine {
             emb_stage: vec![0u16; MAX_CHUNK_M * h],
             handle,
             has_dflash: false,
+            has_vision: false,
+            vision_cache: Mutex::new(VecDeque::with_capacity(16)),
             spec_committed_block_start: None,
         })
+    }
+
+    pub fn supports_vision(&self) -> bool {
+        self.has_vision
+    }
+
+    pub fn attach_vision(&mut self, vision_mgx: &MgxFile) -> Result<()> {
+        let vc = &vision_mgx.header.config;
+        let meta = &vision_mgx.header.metadata;
+        let hidden_size = vc.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(1536) as i32;
+        let intermediate_size = vc.get("intermediate_size").and_then(|v| v.as_u64()).unwrap_or(8960) as i32;
+        let num_hidden_layers = vc.get("num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(50) as i32;
+        let num_attention_heads = vc.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16) as i32;
+        let head_dim = hidden_size / num_attention_heads;
+        let layer_norm_eps = vc.get("layer_norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
+        let out_hidden_size = meta.get("out_hidden_size").and_then(|v| v.as_u64()).unwrap_or(6144) as i32;
+        let projector_hidden_size = meta.get("projector_hidden_size").and_then(|v| v.as_u64()).unwrap_or(4096) as i32;
+        let text_hidden_size = self.cfg.hidden_size as i32;
+        let text_rms_norm_eps = self.cfg.rms_norm_eps;
+
+        let is_full_attn: Vec<u8> = vc
+            .get("layer_types")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| u8::from(x.as_str() == Some("full_attention")))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![0u8; num_hidden_layers as usize]);
+
+        let vdesc = ffi::MgxVisionDesc {
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            head_dim,
+            out_hidden_size,
+            projector_hidden_size,
+            text_hidden_size,
+            layer_norm_eps,
+            text_rms_norm_eps,
+            is_full_attn: is_full_attn.as_ptr(),
+        };
+
+        let patch_img = tensor_bf16(vision_mgx, "patch_embed_img.weight")?;
+        let pos_embed = tensor_bf16(vision_mgx, "pos_embed.weight")?;
+        let ln_pre_w = tensor_f32(vision_mgx, "ln_pre.weight")?;
+        let ln_pre_b = tensor_f32(vision_mgx, "ln_pre.bias")?;
+        let ln_post_w = tensor_f32(vision_mgx, "ln_post.weight")?;
+        let ln_post_b = tensor_f32(vision_mgx, "ln_post.bias")?;
+        let ad_fc1 = tensor_bf16(vision_mgx, "adapter.fc1.weight")?;
+        let ad_fc2 = tensor_bf16(vision_mgx, "adapter.fc2.weight")?;
+        let proj = tensor_bf16(vision_mgx, "projection.weight")?;
+
+        let rc = unsafe {
+            ffi::mgx_metal_vision_init(
+                self.handle,
+                &vdesc,
+                patch_img.as_ptr(),
+                pos_embed.as_ptr(),
+                ln_pre_w.as_ptr(),
+                ln_pre_b.as_ptr(),
+                ln_post_w.as_ptr(),
+                ln_post_b.as_ptr(),
+                ad_fc1.as_ptr(),
+                ad_fc2.as_ptr(),
+                proj.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            bail!("mgx_metal_vision_init failed");
+        }
+
+        for l in 0..num_hidden_layers as usize {
+            let p = format!("layers.{l}");
+            let norm1_w = tensor_f32(vision_mgx, &format!("{p}.norm1.weight"))?;
+            let norm1_b = tensor_f32(vision_mgx, &format!("{p}.norm1.bias"))?;
+            let qkv_w = tensor_bf16(vision_mgx, &format!("{p}.attn.qkv.weight"))?;
+            let qkv_b = tensor_f32(vision_mgx, &format!("{p}.attn.qkv.bias"))?;
+            let proj_w = tensor_bf16(vision_mgx, &format!("{p}.attn.proj.weight"))?;
+            let proj_b = tensor_f32(vision_mgx, &format!("{p}.attn.proj.bias"))?;
+            let norm2_w = tensor_f32(vision_mgx, &format!("{p}.norm2.weight"))?;
+            let norm2_b = tensor_f32(vision_mgx, &format!("{p}.norm2.bias"))?;
+            let fc1_w = tensor_bf16(vision_mgx, &format!("{p}.mlp.fc1.weight"))?;
+            let fc1_b = tensor_f32(vision_mgx, &format!("{p}.mlp.fc1.bias"))?;
+            let fc2_w = tensor_bf16(vision_mgx, &format!("{p}.mlp.fc2.weight"))?;
+            let fc2_b = tensor_f32(vision_mgx, &format!("{p}.mlp.fc2.bias"))?;
+
+            let lrc = unsafe {
+                ffi::mgx_metal_vision_set_layer(
+                    self.handle,
+                    l as i32,
+                    norm1_w.as_ptr(),
+                    norm1_b.as_ptr(),
+                    qkv_w.as_ptr(),
+                    qkv_b.as_ptr(),
+                    proj_w.as_ptr(),
+                    proj_b.as_ptr(),
+                    norm2_w.as_ptr(),
+                    norm2_b.as_ptr(),
+                    fc1_w.as_ptr(),
+                    fc1_b.as_ptr(),
+                    fc2_w.as_ptr(),
+                    fc2_b.as_ptr(),
+                )
+            };
+            if lrc != 0 {
+                bail!("mgx_metal_vision_set_layer({l}) failed");
+            }
+        }
+
+        unsafe { ffi::mgx_metal_commit_residency(self.handle) };
+        let v_gb = unsafe { ffi::mgx_metal_vision_vram_bytes(self.handle) } as f64 / 1e9;
+        eprintln!(
+            "[mgx-metal] Vision tower loaded: {num_hidden_layers}L BF16 ViT-G/14 ({v_gb:.2} GB unified memory, single-CB Metal 4.1 NAX)"
+        );
+        self.has_vision = true;
+        Ok(())
+    }
+
+    pub fn encode_patches_raw(
+        &self,
+        patches_bf16: &[u16],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<EncodedImage> {
+        if !self.has_vision {
+            bail!("vision tower not attached (pass --vision <path>)");
+        }
+        let geom = compute_vision_geometry(grid_h, grid_w);
+        let mut out_embeds = vec![0u16; geom.n_tokens * self.cfg.hidden_size];
+        let mut gpu_ms = 0.0f64;
+        let rc = unsafe {
+            ffi::mgx_metal_vision_encode(
+                self.handle,
+                patches_bf16.as_ptr(),
+                grid_h as i32,
+                grid_w as i32,
+                geom.interp_idx.as_ptr(),
+                geom.interp_wt.as_ptr(),
+                geom.win_idx.as_ptr(),
+                geom.rev_idx.as_ptr(),
+                geom.cos_sin.as_ptr(),
+                geom.win_tiles.as_ptr(),
+                geom.win_tiles.len() as i32,
+                geom.full_tiles.as_ptr(),
+                geom.full_tiles.len() as i32,
+                out_embeds.as_mut_ptr(),
+                &mut gpu_ms,
+            )
+        };
+        if rc != 0 {
+            bail!("mgx_metal_vision_encode failed ({grid_h}x{grid_w})");
+        }
+        Ok(EncodedImage {
+            grid_h,
+            grid_w,
+            n_tokens: geom.n_tokens,
+            embeds_bf16: out_embeds,
+            encode_ms: gpu_ms,
+        })
+    }
+
+    /// Encode (or hit 16-entry LRU cache for) an image from raw PNG/JPEG/WebP/GIF/BMP bytes.
+    pub fn encode_image_raw(&self, raw_bytes: &[u8]) -> Result<Arc<EncodedImage>> {
+        if !self.has_vision {
+            bail!("vision tower not attached (pass --vision <path>)");
+        }
+        let key = (hash_image_bytes(raw_bytes), raw_bytes.len());
+        if let Ok(mut cache) = self.vision_cache.lock() {
+            if let Some(pos) = cache.iter().position(|(h, l, _)| (*h, *l) == key) {
+                let item = cache.remove(pos).unwrap();
+                let res = item.2.clone();
+                cache.push_front(item);
+                return Ok(res);
+            }
+        }
+        let (patches, grid_h, grid_w) = preprocess_image_bytes(raw_bytes, VIS_MAX_IMAGE_TOKENS)?;
+        let enc = Arc::new(self.encode_patches_raw(&patches, grid_h, grid_w)?);
+        if let Ok(mut cache) = self.vision_cache.lock() {
+            if cache.len() >= 16 {
+                cache.pop_back();
+            }
+            cache.push_front((key.0, key.1, enc.clone()));
+        }
+        Ok(enc)
     }
 
     pub fn attach_dflash2(&mut self, _target_mgx: &MgxFile, draft_mgx: &MgxFile) -> Result<()> {
@@ -734,6 +994,7 @@ impl MgxEngine {
     fn forward_chunk_impl(
         &mut self,
         tokens: &[u32],
+        img_spans: &[(usize, Arc<EncodedImage>)],
         compute_logits: bool,
         tree_mode: bool,
         tree_depths: Option<&[i32; 16]>,
@@ -746,7 +1007,29 @@ impl MgxEngine {
             bail!("context overflow: {} + {} > {}", start_pos, m, self.max_ctx);
         }
 
-        self.embed.gather_into(tokens, &mut self.emb_stage[..m * h]);
+        if img_spans.is_empty() {
+            self.embed.gather_into(tokens, &mut self.emb_stage[..m * h]);
+        } else {
+            // Safe text gather (synthetic high-bit tags or patch IDs clamp to 0 before override).
+            let safe_toks: Vec<u32> = tokens
+                .iter()
+                .map(|&t| if (t as usize) < self.cfg.vocab_size { t } else { 0 })
+                .collect();
+            self.embed.gather_into(&safe_toks, &mut self.emb_stage[..m * h]);
+            let chunk_end = start_pos + m;
+            for (img_start, enc) in img_spans {
+                let img_end = img_start + enc.n_tokens;
+                let ov_s = start_pos.max(*img_start);
+                let ov_e = chunk_end.min(img_end);
+                if ov_s < ov_e {
+                    let dst_row = ov_s - start_pos;
+                    let src_row = ov_s - *img_start;
+                    let cnt = ov_e - ov_s;
+                    self.emb_stage[dst_row * h..(dst_row + cnt) * h]
+                        .copy_from_slice(&enc.embeds_bf16[src_row * h..(src_row + cnt) * h]);
+                }
+            }
+        }
         let lm_m = if m <= 64 { m } else { 1 };
         let mut vals = if compute_logits { vec![0.0f32; lm_m * TOPK_EXCHANGE] } else { Vec::new() };
         let mut ids = if compute_logits { vec![0i32; lm_m * TOPK_EXCHANGE] } else { Vec::new() };
@@ -798,7 +1081,7 @@ impl MgxEngine {
             let chunk = &tokens[off..(off + MAX_CHUNK_M).min(tokens.len())];
             let is_last = off + chunk.len() == tokens.len();
             let chunk_start = self.pos;
-            let res = self.forward_chunk_impl(chunk, is_last, false, None, None)?;
+            let res = self.forward_chunk_impl(chunk, &[], is_last, false, None, None)?;
             if self.has_dflash && !is_last {
                 self.commit_dflash_context(chunk.len(), chunk_start)?;
             }
@@ -811,6 +1094,14 @@ impl MgxEngine {
     }
 
     pub fn prefill_with_dflash(&mut self, tokens: &[u32]) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.prefill_multimodal_with_dflash(tokens, &[])
+    }
+
+    pub fn prefill_multimodal_with_dflash(
+        &mut self,
+        tokens: &[u32],
+        img_spans: &[(usize, Arc<EncodedImage>)],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
         assert!(!tokens.is_empty());
         let total_end = self.pos + tokens.len();
         let df_keep_from = total_end.saturating_sub(2048);
@@ -821,7 +1112,7 @@ impl MgxEngine {
             let is_last = off + chunk.len() == tokens.len();
             let chunk_start = self.pos;
             let chunk_end = chunk_start + chunk.len();
-            let res = self.forward_chunk_impl(chunk, is_last, false, None, None)?;
+            let res = self.forward_chunk_impl(chunk, img_spans, is_last, false, None, None)?;
             if self.has_dflash && chunk_end > df_keep_from {
                 self.commit_dflash_context(chunk.len(), chunk_start)?;
             }
@@ -886,15 +1177,15 @@ impl MgxEngine {
         depths: &[i32; 16],
         masks: &[u16; 16],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.forward_chunk_impl(tokens, true, true, Some(depths), Some(masks))
+        self.forward_chunk_impl(tokens, &[], true, true, Some(depths), Some(masks))
     }
 
     pub fn forward_linear32(&mut self, tokens: &[u32; 32]) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.forward_chunk_impl(tokens, true, false, None, None)
+        self.forward_chunk_impl(tokens, &[], true, false, None, None)
     }
 
     pub fn forward_linear64(&mut self, tokens: &[u32; 64]) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.forward_chunk_impl(tokens, true, false, None, None)
+        self.forward_chunk_impl(tokens, &[], true, false, None, None)
     }
 
     pub fn draft_block(

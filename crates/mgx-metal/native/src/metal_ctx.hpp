@@ -68,6 +68,14 @@ enum PsoId : uint32_t {
     PSO_DF_ATTN_MERGE_BF16_GSUM,
     PSO_DF_SELECTOR_SCORES,
 
+    // 04_vision.metal
+    PSO_VIS_BF16_GEMM_NAX_64x64,
+    PSO_VIS_ADD_POS_LN_PRE_WIN,
+    PSO_VIS_LAYERNORM_BF16,
+    PSO_VIS_QKV_ROPE_TRANSPOSE,
+    PSO_VIS_ATTN_NAX_HD96,
+    PSO_VIS_REV_LN_POST_SHUFFLE,
+
     PSO_COUNT
 };
 
@@ -120,6 +128,13 @@ static const char* kPsoNames[PSO_COUNT] = {
     "dflash_bidir_attn_splitkv",
     "dflash_attn_merge_bf16_gsum",
     "dflash_selector_scores",
+
+    "vis_bf16_gemm_nax_64x64",
+    "vis_add_pos_ln_pre_window_perm",
+    "vis_layernorm_bf16",
+    "vis_qkv_rope_transpose",
+    "vis_attn_nax_hd96",
+    "vis_reverse_ln_post_shuffle",
 };
 
 struct MetalCtx {
