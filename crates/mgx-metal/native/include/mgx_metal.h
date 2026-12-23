@@ -270,6 +270,32 @@ int mgx_metal_vision_encode(
     double*               out_ms
 );
 
+// ---- Layer-1 Sparse Engram Graft (DeepSeek-V4.1 Layer-1 memory adapter) ----
+int mgx_metal_engram_init(
+    MgxMetalHandle* h,
+    int32_t         d_engram,
+    int32_t         d_model,
+    float           eps,
+    float           tau,
+    float           gamma,
+    float           gate_bias,
+    const float*    norm_e,
+    const float*    norm_h,
+    const float*    norm_k,
+    const uint16_t* w_key_bf16,
+    const uint16_t* w_val_bf16
+);
+
+int mgx_metal_engram_set_step(
+    MgxMetalHandle* h,
+    const uint16_t* e_bf16,
+    const uint8_t*  valid,
+    int32_t         m,
+    float           alpha
+);
+
+uint64_t mgx_metal_engram_vram_bytes(const MgxMetalHandle* h);
+
 #ifdef __cplusplus
 }
 #endif

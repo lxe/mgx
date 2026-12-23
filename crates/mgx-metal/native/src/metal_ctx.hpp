@@ -76,6 +76,12 @@ enum PsoId : uint32_t {
     PSO_VIS_ATTN_NAX_HD96,
     PSO_VIS_REV_LN_POST_SHUFFLE,
 
+    // 05_engram.metal
+    PSO_ENGRAM_NORM_BF16,
+    PSO_ENGRAM_BF16_GEMV,
+    PSO_ENGRAM_BF16_GEMM_NAX,
+    PSO_ENGRAM_GATE_ADD_PRENORM_GSUM,
+
     PSO_COUNT
 };
 
@@ -135,6 +141,11 @@ static const char* kPsoNames[PSO_COUNT] = {
     "vis_qkv_rope_transpose",
     "vis_attn_nax_hd96",
     "vis_reverse_ln_post_shuffle",
+
+    "engram_norm_bf16",
+    "engram_bf16_gemv",
+    "engram_bf16_gemm_nax",
+    "engram_gate_add_prenorm_gsum",
 };
 
 struct MetalCtx {

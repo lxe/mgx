@@ -242,6 +242,7 @@ fn run_single_job(
         cached_tokens.clear();
     } else {
         eng.pos = prefix_used;
+        eng.sync_prefix_tokens(&expanded_ids[..prefix_used]);
         cached_tokens.truncate(prefix_used);
     }
 

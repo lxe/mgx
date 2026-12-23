@@ -30,6 +30,15 @@ enum Cmd {
         draft: Option<PathBuf>,
         #[arg(long)]
         vision: Option<PathBuf>,
+        /// Optional Layer-1 Engram graft adapter safetensors (e.g. muse_engram_l1_graft_v3.safetensors)
+        #[arg(long)]
+        engram_graft: Option<PathBuf>,
+        /// Directory containing DeepSeek-V4.1 Layer-1 shard (model-00047-of-00048.safetensors) + tokenizer.json
+        #[arg(long)]
+        engram_tables: Option<PathBuf>,
+        /// Layer-1 Engram graft scale (1.0 = calibrated default, 0.0 = bit-exact off-switch)
+        #[arg(long, default_value_t = 1.0)]
+        engram_alpha: f32,
         #[arg(long, default_value = "Muse-Glimmer-1.5-30B")]
         model_name: String,
         #[arg(long, default_value = "0.0.0.0")]
@@ -144,6 +153,32 @@ enum Cmd {
         /// Speculative decoding mode: ze (exact Verify-16 Tree + ZE, default), mze (monotone ZE), or linear
         #[arg(long, default_value = "ze")]
         spec_mode: String,
+        /// Optional Layer-1 Engram graft adapter safetensors
+        #[arg(long)]
+        engram_graft: Option<PathBuf>,
+        /// Directory containing DeepSeek-V4.1 Layer-1 shard + tokenizer.json
+        #[arg(long)]
+        engram_tables: Option<PathBuf>,
+        /// Layer-1 Engram graft scale (1.0 = calibrated default, 0.0 = bit-exact off-switch)
+        #[arg(long, default_value_t = 1.0)]
+        engram_alpha: f32,
+    },
+    /// Paired alpha=0.0 vs alpha=1.0 Layer-1 Engram graft verification + Factual/Code QA shootout
+    EvalEngram {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        #[arg(long)]
+        engram_graft: PathBuf,
+        #[arg(long)]
+        engram_tables: PathBuf,
+        #[arg(long, default_value = "metal")]
+        topology: String,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long, default_value_t = 1.0)]
+        alpha: f32,
     },
 }
 
@@ -154,6 +189,9 @@ fn run(cli: Cli) -> Result<()> {
             model,
             draft,
             vision,
+            engram_graft,
+            engram_tables,
+            engram_alpha,
             model_name,
             host,
             port,
@@ -167,12 +205,11 @@ fn run(cli: Cli) -> Result<()> {
             webui_dir,
         } => {
             let mgx = MgxFile::open(&model)?;
-            let tok = Tokenizer::from_bytes(
-                mgx.tokenizer_json()
-                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                    .as_bytes(),
-            )
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let tok_json = mgx
+                .tokenizer_json()
+                .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?;
+            let tok = Tokenizer::from_bytes(tok_json.as_bytes())
+                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
             let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             if let Some(dpath) = &draft {
@@ -182,6 +219,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(vpath) = &vision {
                 let v_mgx = MgxFile::open(vpath)?;
                 eng.attach_vision(&v_mgx)?;
+            }
+            if let (Some(gpath), Some(tdir)) = (&engram_graft, &engram_tables) {
+                eng.attach_engram_graft(gpath, tdir, engram_alpha, tok_json)?;
             }
             let cfg = ServeConfig {
                 model_name,
@@ -607,19 +647,24 @@ fn run(cli: Cli) -> Result<()> {
             top_k,
             seed,
             spec_mode,
+            engram_graft,
+            engram_tables,
+            engram_alpha,
         } => {
             let mgx = MgxFile::open(&model)?;
-            let tok = Tokenizer::from_bytes(
-                mgx.tokenizer_json()
-                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                    .as_bytes(),
-            )
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let tok_json = mgx
+                .tokenizer_json()
+                .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?;
+            let tok = Tokenizer::from_bytes(tok_json.as_bytes())
+                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
             let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             if let Some(dpath) = &draft {
                 let d_mgx = MgxFile::open(dpath)?;
                 eng.attach_dflash2(&mgx, &d_mgx)?;
+            }
+            if let (Some(gpath), Some(tdir)) = (&engram_graft, &engram_tables) {
+                eng.attach_engram_graft(gpath, tdir, engram_alpha, tok_json)?;
             }
 
             let eff = ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);
@@ -862,6 +907,183 @@ fn run(cli: Cli) -> Result<()> {
                     n_gen as f64 / td.max(1e-6)
                 );
             }
+            Ok(())
+        }
+        Cmd::EvalEngram {
+            model,
+            draft,
+            engram_graft,
+            engram_tables,
+            topology,
+            ctx,
+            alpha,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let tok_json = mgx
+                .tokenizer_json()
+                .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?;
+            let tok = Tokenizer::from_bytes(tok_json.as_bytes())
+                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::SingleGpu);
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
+            if let Some(dpath) = &draft {
+                let d_mgx = MgxFile::open(dpath)?;
+                eng.attach_dflash2(&mgx, &d_mgx)?;
+            }
+
+            // 1. Capture unattached stock top-16 logits for bit-exact alpha=0.0 check
+            let sanity_prompt = "Question: What is the capital of France?\nAnswer:";
+            let sanity_ids: Vec<u32> = tok
+                .encode(sanity_prompt, false)
+                .map_err(|e| anyhow::anyhow!("encode: {e}"))?
+                .get_ids()
+                .to_vec();
+            eng.reset();
+            let stock_out = eng.forward(&sanity_ids)?;
+            let stock_top = &stock_out[stock_out.len() - 1];
+
+            // Attach graft & verify alpha=0.0 is 100% BIT-EXACT (0.0000 max logit delta!)
+            eng.attach_engram_graft(&engram_graft, &engram_tables, 0.0, tok_json)?;
+            eng.reset();
+            let off_out = eng.forward(&sanity_ids)?;
+            let off_top = &off_out[off_out.len() - 1];
+            let max_dlogit = stock_top
+                .iter()
+                .zip(off_top.iter())
+                .map(|(a, b)| if a.0 == b.0 { (a.1 - b.1).abs() } else { 999.0 })
+                .fold(0.0f32, f32::max);
+            println!(
+                "[eval-engram] Off-switch parity (alpha=0.0 vs stock): top1={} vs {}, max_dlogit={:.6}",
+                stock_top[0].0, off_top[0].0, max_dlogit
+            );
+            anyhow::ensure!(max_dlogit == 0.0, "alpha=0.0 off-switch was NOT bit-exact!");
+
+            // Check alpha=1.0 live delta on sanity prompt
+            eng.set_engram_alpha(alpha);
+            eng.reset();
+            let on_out = eng.forward(&sanity_ids)?;
+            let on_top = &on_out[on_out.len() - 1];
+            println!(
+                "[eval-engram] Live graft sanity (alpha={:.2}): top1={} ({:?}) logit={:.4} (stock {:.4})",
+                alpha,
+                on_top[0].0,
+                tok.decode(&[on_top[0].0], false).unwrap_or_default(),
+                on_top[0].1,
+                stock_top[0].1
+            );
+
+            // 2. Paired Factual & Code/CAD QA shootout (alpha=0.0 vs alpha=1.0, raw + chat!)
+            let raw_cases: &[(&str, &str)] = &[
+                ("Burundi capital", "Question: What is the political capital of Burundi?\nAnswer:"),
+                ("Sri Lanka capital", "Question: What is the legislative capital of Sri Lanka?\nAnswer:"),
+                ("CadQuery chamfer", "Question: What CadQuery method chamfers edges?\nAnswer:"),
+                ("Blender link object", "Question: In Blender Python API, how do you link an object `obj` to the active collection?\nAnswer:"),
+                ("Rust BTreeMap entry", "Question: In Rust std::collections::BTreeMap, what method chain inserts a default value if absent?\nAnswer:"),
+                ("Metal simd_sum", "Question: What Metal Shading Language function sums across a simdgroup?\nAnswer:"),
+                ("Cherenkov radiation", "Question: What is the name of the electromagnetic radiation emitted when a charged particle passes through a dielectric medium faster than the phase velocity of light in that medium?\nAnswer:"),
+                ("Kármán line", "Question: At what altitude in kilometers is the Kármán line defined?\nAnswer:"),
+                ("SQLite WAL pragma", "Question: What SQLite PRAGMA enables Write-Ahead Logging mode?\nAnswer:"),
+                ("POSIX mmap flag", "Question: What POSIX madvise advice flag tells the kernel pages will be accessed randomly?\nAnswer:"),
+            ];
+
+            let run_raw = |eng: &mut mgx_server::backend::MgxEngine, prompt: &str, a: f32| -> Result<(String, f64, usize)> {
+                eng.set_engram_alpha(a);
+                eng.reset();
+                let ids: Vec<u32> = tok.encode(prompt, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids().to_vec();
+                let first = eng.forward(&ids)?;
+                let mut cur = first[first.len() - 1][0].0;
+                let mut out_ids = Vec::new();
+                let td0 = Instant::now();
+                for _ in 0..24 {
+                    if cur == TOK_EOS || cur == TOK_EOT {
+                        break;
+                    }
+                    out_ids.push(cur);
+                    let piece = tok.decode(&[cur], false).unwrap_or_default();
+                    if piece.contains('\n') && out_ids.len() >= 2 {
+                        break;
+                    }
+                    let step = eng.forward(&[cur])?;
+                    cur = step[0][0].0;
+                }
+                let dt_ms = td0.elapsed().as_secs_f64() * 1e3;
+                let text = tok.decode(&out_ids, false).unwrap_or_default();
+                let line = text.lines().next().unwrap_or("").trim().to_string();
+                Ok((line, dt_ms, out_ids.len()))
+            };
+
+            let run_chat = |eng: &mut mgx_server::backend::MgxEngine, prompt: &str, a: f32| -> Result<(String, f64, usize)> {
+                eng.set_engram_alpha(a);
+                eng.reset();
+                let rendered = render_chat_prompt(
+                    &[ChatMessage { role: "user".into(), content: prompt.into(), ..Default::default() }],
+                    ReasoningEffort::Low,
+                    true,
+                );
+                let ids: Vec<u32> = tok.encode(rendered, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids().to_vec();
+                let first = eng.forward(&ids)?;
+                let mut cur = first[first.len() - 1][0].0;
+                let mut out_ids = Vec::new();
+                let td0 = Instant::now();
+                for _ in 0..32 {
+                    if cur == TOK_EOS || cur == TOK_EOT {
+                        break;
+                    }
+                    out_ids.push(cur);
+                    let step = eng.forward(&[cur])?;
+                    cur = step[0][0].0;
+                }
+                let dt_ms = td0.elapsed().as_secs_f64() * 1e3;
+                let mut parser = StreamSegmentParser::new(true);
+                let mut content = String::new();
+                for &tid in &out_ids {
+                    let piece = tok.decode(&[tid], false).unwrap_or_default();
+                    let d = parser.push(tid, &piece);
+                    content.push_str(&d.content);
+                }
+                Ok((content.trim().replace('\n', " "), dt_ms, out_ids.len()))
+            };
+
+            let mut tot_ms_off = 0.0f64;
+            let mut tot_tok_off = 0usize;
+            let mut tot_ms_on = 0.0f64;
+            let mut tot_tok_on = 0usize;
+            let mut changed_raw = 0usize;
+
+            println!("\n=== RAW COMPLETION QA SHOOTOUT (alpha=0.0 vs alpha={:.2}) ===", alpha);
+            for (label, q) in raw_cases {
+                let (ans0, ms0, n0) = run_raw(&mut eng, q, 0.0)?;
+                let (ans1, ms1, n1) = run_raw(&mut eng, q, alpha)?;
+                tot_ms_off += ms0; tot_tok_off += n0;
+                tot_ms_on += ms1; tot_tok_on += n1;
+                let mark = if ans0 != ans1 { changed_raw += 1; "CHANGED" } else { "same   " };
+                println!("[{mark}] {label:<20} | OFF: {ans0:?} | ON: {ans1:?}");
+            }
+
+            let mut changed_chat = 0usize;
+            println!("\n=== CHAT TEMPLATE QA SHOOTOUT (m>=160 NAX prefill, alpha=0.0 vs alpha={:.2}) ===", alpha);
+            for (label, q) in &raw_cases[..6] {
+                let (ans0, ms0, n0) = run_chat(&mut eng, q, 0.0)?;
+                let (ans1, ms1, n1) = run_chat(&mut eng, q, alpha)?;
+                tot_ms_off += ms0; tot_tok_off += n0;
+                tot_ms_on += ms1; tot_tok_on += n1;
+                let mark = if ans0 != ans1 { changed_chat += 1; "CHANGED" } else { "same   " };
+                println!("[{mark}] {label:<20} | OFF: {ans0:?} | ON: {ans1:?}");
+            }
+
+            let ms_tok_off = tot_ms_off / tot_tok_off.max(1) as f64;
+            let ms_tok_on = tot_ms_on / tot_tok_on.max(1) as f64;
+            println!(
+                "\n[eval-engram] Summary: raw {}/{} changed, chat {}/6 changed | M=1 decode: OFF {:.2} ms/tok ({:.1} tok/s) vs ON {:.2} ms/tok ({:.1} tok/s, delta {:+.2} ms/tok)",
+                changed_raw,
+                raw_cases.len(),
+                changed_chat,
+                ms_tok_off,
+                1000.0 / ms_tok_off.max(1e-6),
+                ms_tok_on,
+                1000.0 / ms_tok_on.max(1e-6),
+                ms_tok_on - ms_tok_off
+            );
             Ok(())
         }
     }

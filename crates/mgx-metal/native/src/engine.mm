@@ -237,6 +237,42 @@ struct VisRopeParams { uint32_t N, N_pad, n_heads, hd; };
 struct VisAttnParams { uint32_t N_pad, n_heads; float scale; uint32_t n_tiles; };
 struct VisShuffleParams { uint32_t grid_h, grid_w, D; float eps; };
 
+struct EngramParams {
+    uint32_t M;
+    uint32_t H;
+    uint32_t D_eng;
+    float    eps_eng;
+    float    eps_pre;
+    float    tau;
+    float    gate_bias;
+    float    alpha_gamma;
+};
+
+struct EngramState {
+    bool     ready       = false;
+    bool     step_active = false;
+    uint32_t d_engram    = 6144;
+    uint32_t d_model     = 6656;
+    float    eps         = 1e-5f;
+    float    tau         = 0.40f;
+    float    gamma       = 0.40613f;
+    float    gate_bias   = 0.03641f;
+    float    step_alpha  = 1.0f;
+    uint64_t vram_bytes  = 0;
+
+    id<MTLBuffer> norm_e   = nil; // [6144] f32
+    id<MTLBuffer> norm_h   = nil; // [6656] f32
+    id<MTLBuffer> norm_k   = nil; // [6656] f32
+    id<MTLBuffer> w_key    = nil; // [6656, 6144] bf16
+    id<MTLBuffer> w_val    = nil; // [6656, 6144] bf16
+
+    id<MTLBuffer> e_raw    = nil; // shared [576, 6144] bf16
+    id<MTLBuffer> valid    = nil; // shared [576] u8
+    id<MTLBuffer> e_norm   = nil; // private [576, 6144] bf16
+    id<MTLBuffer> k_buf    = nil; // private [576, 6656] bf16
+    id<MTLBuffer> v_buf    = nil; // private [576, 6656] bf16
+};
+
 struct Engine {
     MetalCtx      mtl;
     MgxTargetDesc desc{};
@@ -277,6 +313,72 @@ struct Engine {
 
     DFlashState df;
     VisionState vis;
+    EngramState engram;
+
+    inline void encode_engram_l1_graft(
+        __unsafe_unretained id<MTLComputeCommandEncoder> enc,
+        uint32_t m
+    ) const {
+        const uint32_t H = engram.d_model;
+        const uint32_t D = engram.d_engram;
+        EngramParams ep{
+            m, H, D, engram.eps, desc.rms_norm_eps,
+            engram.tau, engram.gate_bias, engram.step_alpha * engram.gamma
+        };
+
+        // 1. e_norm = rms_norm(e_raw, norm_e) (dispatches m_pad TGs when m > 4 to zero-fill NAX tail!)
+        const uint32_t m_norm = (m > 4u) ? ((m + 63u) & ~63u) : m;
+        mtl.set_pso(enc, PSO_ENGRAM_NORM_BF16);
+        mtl.set_buf(enc, engram.e_raw, 0, 0);
+        mtl.set_buf(enc, engram.norm_e, 0, 1);
+        mtl.set_buf(enc, engram.e_norm, 0, 2);
+        mtl.set_bytes(enc, &ep, sizeof(ep), 3);
+        mtl.disp_tg(enc, MTLSizeMake(m_norm, 1, 1), MTLSizeMake(256, 1, 1));
+        mtl.barrier(enc);
+
+        // 2. Concurrent k = e_norm @ W_key^T AND v = e_norm @ W_val^T!
+        if (m <= 4u) {
+            const uint32_t gx = (H + 7u) / 8u;
+            mtl.set_pso(enc, PSO_ENGRAM_BF16_GEMV);
+            mtl.set_buf(enc, engram.e_norm, 0, 0);
+            mtl.set_buf(enc, engram.w_key, 0, 1);
+            mtl.set_buf(enc, engram.k_buf, 0, 2);
+            mtl.set_bytes(enc, &ep, sizeof(ep), 3);
+            mtl.disp_tg(enc, MTLSizeMake(gx, 1, 1), MTLSizeMake(128, 1, 1));
+
+            mtl.set_buf(enc, engram.w_val, 0, 1);
+            mtl.set_buf(enc, engram.v_buf, 0, 2);
+            mtl.disp_tg(enc, MTLSizeMake(gx, 1, 1), MTLSizeMake(128, 1, 1));
+        } else {
+            const uint32_t gx = (H + 63u) / 64u;
+            const uint32_t gy = (m + 63u) / 64u;
+            mtl.set_pso(enc, PSO_ENGRAM_BF16_GEMM_NAX);
+            mtl.set_buf(enc, engram.e_norm, 0, 0);
+            mtl.set_buf(enc, engram.w_key, 0, 1);
+            mtl.set_buf(enc, engram.k_buf, 0, 2);
+            mtl.set_bytes(enc, &ep, sizeof(ep), 3);
+            mtl.disp_tg(enc, MTLSizeMake(gx, gy, 1), MTLSizeMake(128, 1, 1));
+
+            mtl.set_buf(enc, engram.w_val, 0, 1);
+            mtl.set_buf(enc, engram.v_buf, 0, 2);
+            mtl.disp_tg(enc, MTLSizeMake(gx, gy, 1), MTLSizeMake(128, 1, 1));
+        }
+        mtl.barrier(enc);
+
+        // 3. Fused sparse gate + residual add into h_res + Layer-1 input_norm -> x_norm + x_gsum!
+        mtl.set_pso(enc, PSO_ENGRAM_GATE_ADD_PRENORM_GSUM);
+        mtl.set_buf(enc, h_res, 0, 0);
+        mtl.set_buf(enc, engram.k_buf, 0, 1);
+        mtl.set_buf(enc, engram.v_buf, 0, 2);
+        mtl.set_buf(enc, engram.valid, 0, 3);
+        mtl.set_buf(enc, engram.norm_h, 0, 4);
+        mtl.set_buf(enc, engram.norm_k, 0, 5);
+        mtl.set_buf(enc, layers[1].input_norm, 0, 6);
+        mtl.set_buf(enc, x_norm, 0, 7);
+        mtl.set_buf(enc, x_gsum, 0, 8);
+        mtl.set_bytes(enc, &ep, sizeof(ep), 9);
+        mtl.disp_tg(enc, MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
+    }
 
     inline void encode_fq4_linear(
         __unsafe_unretained id<MTLComputeCommandEncoder> enc,
@@ -891,12 +993,13 @@ int mgx_metal_forward(
             e.mtl.barrier(enc);
 
             // 2g. Fused PostFFNNorm + Residual + NEXT Layer input_norm (or final_norm!) + gsum!
+            const bool do_engram_l1 = (l == 0u) && e.engram.ready && e.engram.step_active;
             id<MTLBuffer> next_w = lw.input_norm;
             uint32_t has_next = 0u;
             uint32_t norm_last_only = 0u;
             if (l + 1u < n_layers) {
                 next_w = e.layers[l + 1u].input_norm;
-                has_next = 1u;
+                has_next = do_engram_l1 ? 0u : 1u;
             } else if (compute_logits) {
                 next_w = e.final_norm;
                 has_next = 1u;
@@ -915,7 +1018,12 @@ int mgx_metal_forward(
                 e.mtl.disp_tg(enc, MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
             }
             e.mtl.barrier(enc);
+            if (do_engram_l1) {
+                e.encode_engram_l1_graft(enc, m);
+                e.mtl.barrier(enc);
+            }
         }
+        e.engram.step_active = false;
 
         // 3. Exact Fused Top-64 LM Head
         const uint32_t lm_m = (m <= 64u) ? m : 1u;
@@ -2169,6 +2277,82 @@ int mgx_metal_vision_encode(
     std::memcpy(out_embeds_bf16, [v.emb_out contents], size_t(N_tok) * TH * 2u);
     if (out_ms) *out_ms = gpu_ms;
     return 0;
+}
+
+int mgx_metal_engram_init(
+    MgxMetalHandle* h,
+    int32_t d_engram,
+    int32_t d_model,
+    float eps,
+    float tau,
+    float gamma,
+    float gate_bias,
+    const float* norm_e,
+    const float* norm_h,
+    const float* norm_k,
+    const uint16_t* w_key_bf16,
+    const uint16_t* w_val_bf16
+) {
+    auto& e = h->eng;
+    auto& g = e.engram;
+    g.d_engram  = uint32_t(d_engram);
+    g.d_model   = uint32_t(d_model);
+    g.eps       = eps;
+    g.tau       = tau;
+    g.gamma     = gamma;
+    g.gate_bias = gate_bias;
+
+    const size_t ne_b = size_t(d_engram) * 4u;
+    const size_t nh_b = size_t(d_model) * 4u;
+    const size_t w_b  = size_t(d_model) * size_t(d_engram) * 2u;
+
+    g.norm_e = e.mtl.upload_private_ro(norm_e, ne_b);
+    g.norm_h = e.mtl.upload_private_ro(norm_h, nh_b);
+    g.norm_k = e.mtl.upload_private_ro(norm_k, nh_b);
+    g.w_key  = e.mtl.upload_private_ro(w_key_bf16, w_b);
+    g.w_val  = e.mtl.upload_private_ro(w_val_bf16, w_b);
+
+    const size_t pad_m = MAX_CHUNK_M + 64u;
+    g.e_raw  = e.mtl.alloc_shared(pad_m * size_t(d_engram) * 2u);
+    g.valid  = e.mtl.alloc_shared(pad_m);
+    g.e_norm = e.mtl.alloc_private_rw(pad_m * size_t(d_engram) * 2u);
+    g.k_buf  = e.mtl.alloc_private_rw(pad_m * size_t(d_model) * 2u);
+    g.v_buf  = e.mtl.alloc_private_rw(pad_m * size_t(d_model) * 2u);
+
+    g.vram_bytes = ne_b + 2u * nh_b + 2u * w_b;
+    g.ready = (g.norm_e && g.norm_h && g.norm_k && g.w_key && g.w_val && g.e_raw && g.valid && g.e_norm && g.k_buf && g.v_buf);
+    g.step_active = false;
+    return g.ready ? 0 : -1;
+}
+
+int mgx_metal_engram_set_step(
+    MgxMetalHandle* h,
+    const uint16_t* e_bf16,
+    const uint8_t* valid,
+    int32_t m,
+    float alpha
+) {
+    auto& g = h->eng.engram;
+    if (!g.ready || m <= 0 || alpha == 0.0f || !e_bf16 || !valid) {
+        g.step_active = false;
+        return 0;
+    }
+    const size_t um = size_t(m);
+    const size_t d_eng = size_t(g.d_engram);
+    std::memcpy([g.e_raw contents], e_bf16, um * d_eng * 2u);
+    // Zero-pad tail rows up to next multiple of 64 for NAX GEMM bounds safety
+    const size_t m_pad = (um + 63u) & ~size_t(63u);
+    if (m_pad > um) {
+        std::memset((uint8_t*)[g.e_raw contents] + um * d_eng * 2u, 0, (m_pad - um) * d_eng * 2u);
+    }
+    std::memcpy([g.valid contents], valid, um);
+    g.step_alpha = alpha;
+    g.step_active = true;
+    return 0;
+}
+
+uint64_t mgx_metal_engram_vram_bytes(const MgxMetalHandle* h) {
+    return h->eng.engram.vram_bytes;
 }
 
 } // extern "C"

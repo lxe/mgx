@@ -2460,6 +2460,22 @@ impl MgxEngine {
         bail!("vision tower is currently implemented on the Metal 4.1 backend (--features metal)")
     }
 
+    pub fn attach_engram_graft(
+        &mut self,
+        _adapter_path: &std::path::Path,
+        _tables_dir: &std::path::Path,
+        _alpha: f32,
+        _recipient_tok_json: &str,
+    ) -> Result<()> {
+        bail!("Layer-1 Engram graft is currently implemented on the Metal 4.1 backend (--features metal)")
+    }
+
+    pub fn set_engram_alpha(&mut self, _alpha: f32) {}
+    pub fn has_engram_graft(&self) -> bool {
+        false
+    }
+    pub fn sync_prefix_tokens(&mut self, _prefix: &[u32]) {}
+
     pub fn encode_patches_raw(
         &self,
         _patches_bf16: &[u16],

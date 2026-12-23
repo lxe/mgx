@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod config;
+pub mod engram;
 pub mod format;
 pub mod vision;
 

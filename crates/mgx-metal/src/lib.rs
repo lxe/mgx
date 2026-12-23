@@ -5,6 +5,7 @@
 //! SuffixDrafterV5, and wide BurstEdit) to run natively on Apple M5 Ultra with zero duplication!
 
 use anyhow::{bail, Result};
+use mgx_core::engram::{EngramAdapterWeights, EngramL1Reader, ENGRAM_DIM};
 use mgx_core::vision::{
     compute_vision_geometry, hash_image_bytes, preprocess_image_bytes, EncodedImage, VisAttnTile,
     VIS_MAX_IMAGE_TOKENS,
@@ -14,6 +15,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub const DFLASH_BLOCK_SIZE: usize = 16;
@@ -336,6 +338,28 @@ mod ffi {
             out_embeds_bf16: *mut u16,
             out_ms: *mut f64,
         ) -> i32;
+        pub fn mgx_metal_engram_init(
+            h: *mut MgxMetalHandle,
+            d_engram: i32,
+            d_model: i32,
+            eps: f32,
+            tau: f32,
+            gamma: f32,
+            gate_bias: f32,
+            norm_e: *const f32,
+            norm_h: *const f32,
+            norm_k: *const f32,
+            w_key_bf16: *const u16,
+            w_val_bf16: *const u16,
+        ) -> i32;
+        pub fn mgx_metal_engram_set_step(
+            h: *mut MgxMetalHandle,
+            e_bf16: *const u16,
+            valid: *const u8,
+            m: i32,
+            alpha: f32,
+        ) -> i32;
+        pub fn mgx_metal_engram_vram_bytes(h: *const MgxMetalHandle) -> u64;
     }
 
     #[repr(C)]
@@ -432,6 +456,14 @@ fn tensor_bf16<'a>(mgx: &'a MgxFile, name: &str) -> Result<&'a [u16]> {
 }
 
 #[cfg(feature = "metal")]
+struct EngramRuntime {
+    reader: EngramL1Reader,
+    alpha: f32,
+    e_stage: Vec<u16>,
+    valid_stage: Vec<u8>,
+}
+
+#[cfg(feature = "metal")]
 pub struct MgxEngine {
     pub cfg: MuseGlimmerConfig,
     pub topology: Topology,
@@ -445,6 +477,9 @@ pub struct MgxEngine {
     has_vision: bool,
     vision_cache: Mutex<VecDeque<(u64, usize, Arc<EncodedImage>)>>,
     spec_committed_block_start: Option<usize>,
+    engram: Option<EngramRuntime>,
+    engram_history: Vec<u32>,
+    last_tree_tokens: [u32; 16],
 }
 
 #[cfg(feature = "metal")]
@@ -476,6 +511,8 @@ impl MgxEngine {
             include_str!("../shaders/03_dflash2.metal"),
             "\n",
             include_str!("../shaders/04_vision.metal"),
+            "\n",
+            include_str!("../shaders/05_engram.metal"),
             "\n",
         );
         let c_shader = CString::new(shader_src)?;
@@ -651,7 +688,77 @@ impl MgxEngine {
             has_vision: false,
             vision_cache: Mutex::new(VecDeque::with_capacity(16)),
             spec_committed_block_start: None,
+            engram: None,
+            engram_history: Vec::with_capacity(4096),
+            last_tree_tokens: [0u32; 16],
         })
+    }
+
+    pub fn attach_engram_graft(
+        &mut self,
+        adapter_path: &Path,
+        tables_dir: &Path,
+        alpha: f32,
+        recipient_tok_json: &str,
+    ) -> Result<()> {
+        let w = EngramAdapterWeights::load(adapter_path)?;
+        if w.d_model != self.cfg.hidden_size {
+            bail!(
+                "Engram adapter d_model={} does not match Muse hidden_size={}",
+                w.d_model,
+                self.cfg.hidden_size
+            );
+        }
+        let reader = EngramL1Reader::open(tables_dir, recipient_tok_json)?;
+        let rc = unsafe {
+            ffi::mgx_metal_engram_init(
+                self.handle,
+                w.d_engram as i32,
+                w.d_model as i32,
+                w.eps,
+                w.tau,
+                w.gamma,
+                w.gate_bias,
+                w.norm_e.as_ptr(),
+                w.norm_h.as_ptr(),
+                w.norm_k.as_ptr(),
+                w.w_key_bf16.as_ptr(),
+                w.w_val_bf16.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            bail!("mgx_metal_engram_init failed");
+        }
+        if unsafe { ffi::mgx_metal_commit_residency(self.handle) } != 0 {
+            bail!("failed re-committing Metal residency set after Engram graft load");
+        }
+        let v_mb = unsafe { ffi::mgx_metal_engram_vram_bytes(self.handle) } as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[mgx-metal] Layer-1 Engram graft loaded: {:.1} MiB adapter (tau={:.3}, gamma={:.4}, alpha={:.2})",
+            v_mb, w.tau, w.gamma, alpha
+        );
+        self.engram = Some(EngramRuntime {
+            reader,
+            alpha,
+            e_stage: vec![0u16; MAX_CHUNK_M * ENGRAM_DIM],
+            valid_stage: vec![0u8; MAX_CHUNK_M],
+        });
+        Ok(())
+    }
+
+    pub fn set_engram_alpha(&mut self, alpha: f32) {
+        if let Some(ref mut g) = self.engram {
+            g.alpha = alpha;
+        }
+    }
+
+    pub fn has_engram_graft(&self) -> bool {
+        self.engram.is_some()
+    }
+
+    pub fn sync_prefix_tokens(&mut self, prefix: &[u32]) {
+        self.engram_history.clear();
+        self.engram_history.extend_from_slice(prefix);
     }
 
     pub fn supports_vision(&self) -> bool {
@@ -989,6 +1096,7 @@ impl MgxEngine {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.spec_committed_block_start = None;
+        self.engram_history.clear();
     }
 
     fn forward_chunk_impl(
@@ -1036,6 +1144,53 @@ impl MgxEngine {
         let capture_taps = self.has_dflash;
         let overlap_dflash = capture_taps && (m == 16 || m == 32 || m == 64);
 
+        // Layer-1 Sparse Engram Graft: prepare causal UTF-8 -> 24-head hash -> FP8->BF16 rows
+        if let Some(ref mut eng_rt) = self.engram {
+            if self.engram_history.len() > start_pos {
+                self.engram_history.truncate(start_pos);
+            }
+            if eng_rt.alpha > 0.0 {
+                let any_valid = eng_rt.reader.fetch_batch_bf16(
+                    &self.engram_history,
+                    tokens,
+                    if tree_mode { tree_masks } else { None },
+                    &mut eng_rt.e_stage[..m * ENGRAM_DIM],
+                    &mut eng_rt.valid_stage[..m],
+                );
+                if any_valid {
+                    unsafe {
+                        ffi::mgx_metal_engram_set_step(
+                            self.handle,
+                            eng_rt.e_stage.as_ptr(),
+                            eng_rt.valid_stage.as_ptr(),
+                            m as i32,
+                            eng_rt.alpha,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        ffi::mgx_metal_engram_set_step(
+                            self.handle,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                            0.0,
+                        );
+                    }
+                }
+            } else {
+                unsafe {
+                    ffi::mgx_metal_engram_set_step(
+                        self.handle,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        0.0,
+                    );
+                }
+            }
+        }
+
         let rc = unsafe {
             ffi::mgx_metal_forward(
                 self.handle,
@@ -1056,6 +1211,13 @@ impl MgxEngine {
             bail!("mgx_metal_forward failed (m={m}, pos={start_pos})");
         }
 
+        if self.engram.is_some() {
+            if tree_mode && m == 16 {
+                self.last_tree_tokens.copy_from_slice(&tokens[..16]);
+            } else {
+                self.engram_history.extend_from_slice(tokens);
+            }
+        }
         self.pos += m;
         self.spec_committed_block_start = if overlap_dflash { Some(start_pos) } else { None };
 
@@ -1137,6 +1299,9 @@ impl MgxEngine {
 
     pub fn commit_verified_dflash(&mut self, block_start: usize, n_commit: usize) -> Result<()> {
         self.pos = block_start + n_commit;
+        if self.engram_history.len() > self.pos {
+            self.engram_history.truncate(self.pos);
+        }
         if self.spec_committed_block_start == Some(block_start) {
             self.spec_committed_block_start = None;
             return Ok(());
@@ -1149,6 +1314,12 @@ impl MgxEngine {
         let path_len = accepted_path.len();
         assert!(path_len >= 1 && path_len <= 16 && accepted_path[0] == 0);
         let contiguous = accepted_path.iter().enumerate().all(|(i, &node)| node == i);
+        if self.engram.is_some() {
+            self.engram_history.truncate(block_start);
+            for &node in accepted_path {
+                self.engram_history.push(self.last_tree_tokens[node]);
+            }
+        }
         self.pos = block_start + path_len;
         let was_spec = self.spec_committed_block_start == Some(block_start);
         self.spec_committed_block_start = None;
