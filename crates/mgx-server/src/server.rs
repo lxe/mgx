@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1026,14 +1026,22 @@ async fn list_models(State(st): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-async fn props(State(st): State<Arc<AppState>>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct PropsQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>) -> Response {
     let busy = st.stats.lock().map(|s| s.state != "idle").unwrap_or(false);
+    let is_router_root = st.models.len() > 1 && q.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none();
+    let (_, meta) = st.resolve_model(q.model.as_deref());
     axum::Json(json!({
         "default_generation_settings": {
             "id": 0,
             "id_task": -1,
-            "n_ctx": st.cfg.ctx,
-            "speculative": st.cfg.has_dflash2,
+            "n_ctx": meta.ctx,
+            "speculative": meta.has_dflash2,
             "is_processing": busy,
             "params": {
                 "n_predict": -1,
@@ -1053,17 +1061,48 @@ async fn props(State(st): State<Arc<AppState>>) -> Response {
             "prompt": ""
         },
         "total_slots": 1,
-        "model_path": st.cfg.model_name,
-        "model_alias": st.cfg.model_name,
-        "role": "model",
-        "modalities": { "vision": st.cfg.has_vision, "audio": false, "video": false },
-        "chat_template": "",
+        "model_path": meta.id,
+        "model_alias": meta.id,
+        "role": if is_router_root { "router" } else { "model" },
+        "modalities": { "vision": meta.has_vision, "audio": false, "video": false },
+        "chat_template": "{% if enable_thinking %}{% endif %}",
         "bos_token": "<|begin_of_text|>",
         "eos_token": "<|eot|>",
         "build_info": concat!("mgx ", env!("CARGO_PKG_VERSION")),
         "ui_settings": {}
     }))
     .into_response()
+}
+
+async fn models_load() -> Response {
+    axum::Json(json!({ "success": true })).into_response()
+}
+
+async fn models_unload() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({ "error": { "message": "multi-resident models remain loaded in mgx" } })),
+    )
+        .into_response()
+}
+
+async fn models_sse() -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(8);
+    tokio::spawn(async move {
+        let _ = tx.send(Ok(Bytes::from_static(b": mgx-router-ready\n\n"))).await;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                break;
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut res = Body::from_stream(stream).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 async fn slots(State(st): State<Arc<AppState>>) -> Response {
@@ -1738,6 +1777,9 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
         .route("/props", get(props))
         .route("/slots", get(slots))
         .route("/v1/models", get(list_models))
+        .route("/models/load", post(models_load))
+        .route("/models/unload", post(models_unload))
+        .route("/models/sse", get(models_sse))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/tools", get(no_tools))

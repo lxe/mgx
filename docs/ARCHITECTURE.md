@@ -95,7 +95,8 @@ Implemented in [`crates/mgx-core/src/engram.rs`](../crates/mgx-core/src/engram.r
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions (streaming SSE + non-streaming, text + base64/data-URI images, native tool calling, `reasoning_content`) |
 | `POST /v1/messages` | Anthropic Messages API (streaming SSE + non-streaming, text + images, thinking blocks, native `tool_use` / `tool_result`) |
 | `GET /v1/models` | Advertises all loaded resident models (primary + `--extra-model` entries) with context window and per-model `vision`/`dflash2`/`engram` capabilities |
-| `GET /props` | Server capabilities including `n_ctx`, default sampling params, and `"modalities": {"vision": true|false}` |
+| `GET /props` | Server capabilities; returns `"role": "router"` when multiple resident models are loaded (enabling the WebUI model switcher dropdown) and per-model props via `/props?model=<id>` |
+| `POST /models/load`, `GET /models/sse` | Router-mode WebUI lifecycle endpoints for instant multi-resident model switching |
 | `GET /slots` | Active slot status, `active_model`, and `loaded_models` |
 | `GET /health` | Readiness health check |
 | `GET /` | Embedded llama.cpp WebUI (or custom `--webui-dir`) |
