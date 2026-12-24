@@ -198,6 +198,47 @@ Open **`http://localhost:<port>/`** (`8085` or `8080` above) for the embedded We
 
 ---
 
+## Options Explained (In Plain English)
+
+Every flag in `mgx serve` is designed around a specific real-world tradeoff. Here is what each one actually does and when you want it on:
+
+### Speed & Speculative Decoding
+
+| Flag | Default | What it does (in plain English) | When to use it |
+|---|---:|---|---|
+| `--draft <file>` | off | Loads the small 5-layer **DFlash-2** assistant (`1.8 GB`). Instead of generating 1 token at a time (`51–70 tok/s`), DFlash-2 guesses up to 16 tokens ahead and the main 30B model checks all 16 in a single pass (**3–6× faster** with zero quality loss). | **Always on** if you have the extra 1.8 GB RAM/VRAM. |
+| `--spec-mode ze` | **default** | **Zero Entropy Speculation (`ZE`):** Turns DFlash-2's guesses into a 16-token branching tree and verifies them using fixed random draws so the output is **100% mathematically identical** to running the 30B model alone at `T=1.0`. | Default for strict exactness (coding benchmarks, evals). |
+| `--spec-mode mze` | opt-in | **Monotone ZE (`MZE`):** Relaxes the tree check slightly — if a guessed token is at least as likely as what the random draw picked, accept it. Usually **+15–50% faster** (`~150 tok/s` chat, `~295–368 tok/s` code) with virtually unnoticeable output difference (<1% on benchmarks). | **Great daily driver** for faster interactive chat, RP, and coding. |
+| `--spec-mode linear` | opt-in | Checks DFlash-2 guesses as a single straight chain instead of a branching tree. Slower than `ze`/`mze`, mainly useful for A/B debugging. | Debugging / ablations only. |
+| `--burst-edit` | off | Turns on **SuffixDrafterV5**: watches your prompt and conversation history for repeated code or text (including JSON-escaped tool calls and diffs). When the model is editing a file or quoting earlier text, it jumps to **32 tokens per step** (`791–981 tok/s`), still verified losslessly. | **Always on** for coding agents and multi-turn editing. Zero downside on normal chat. |
+
+### Capabilities & Add-Ons
+
+| Flag | Default | What it does (in plain English) | When to use it |
+|---|---:|---|---|
+| `--vision <file>` | off | Loads the **50-layer BF16 Vision Tower** (`3.84 GB`, Metal backend) so you can drop screenshots or photos into the WebUI, OpenAI, or Anthropic APIs. Images are cached in an LRU + KV prefix cache so follow-up questions about the same image don't re-encode it. | Turn on whenever you want image/screenshot understanding. |
+| `--engram-graft <file>` + `--engram-tables <dir>` | off | **External encyclopedic memory** (Metal backend): bolts DeepSeek-V4.1's 94.6 GiB Layer-1 n-gram lookup table (read directly from SSD via `mmap`, zero full-table RAM copy) onto Layer 1 via a `156 MiB` learned gate. Helps a 30B model recall obscure world facts, named entities, and exact library/API names instead of guessing or hallucinating. Costs **~2–3 ms/step** (and occasional SSD page reads on brand-new wording). | Great for **factual QA & coding** on `Muse-Glimmer-1.5`. Skip it for **creative writing / RP** where raw speed matters more than trivia recall. |
+| `--engram-alpha <num>` | `1.0` | Scales how strongly the Engram hint is injected (`1.0` = calibrated default, `0.0` = bit-exact off-switch for A/B testing). | Keep at `1.0` (or `0.0` to verify off-switch parity). |
+| `--extra-model <spec>` | none | Keeps **additional finetunes loaded in RAM at the same time** (repeatable). Each model gets its own matched DFlash-2 drafter and independent KV prefix cache, enables the **WebUI model dropdown** automatically, and switches in **0 ms** whenever you pick a model in the WebUI or pass `"model": "..."` over the API. | High-RAM Macs (64 GB+) when you want e.g. `Muse-Glimmer-1.5-30B` for coding and `Amuse-Glummer-30B-v1` for creative writing side-by-side. |
+
+> **`--extra-model` format:** `name=/path/to/model.mgx[,draft=/path/to/dflash2.mgx][,vision=inherit|none|/path.mgx][,ctx=N][,effort=low|medium|high][,engram=none|inherit]`
+> By default, extra models **inherit `--vision`** (same vision tower works on text-only finetunes) and keep **`engram=none`** unless you explicitly pass `engram=inherit`.
+
+### Thinking, Context & Server Settings
+
+| Flag | Default | What it does (in plain English) |
+|---|---:|---|
+| `--effort <level>` | `low` | Default thinking depth (`low`, `medium`, `high`, `xhigh`) when a client doesn't specify one. Higher effort thinks longer before answering; can also be changed per request or in the WebUI reasoning button. |
+| `--no-think` | off | Skips the model's hidden reasoning block by default and answers straight away (fastest time-to-answer; still overridable per request). |
+| `--ctx <tokens>` | `131072` | Maximum conversation length in tokens (`131072` = 128K uses `1.91 GB` KV on Metal; `1048576` = full 1M context uses `14.12 GB` KV). |
+| `--default-max-tokens <n>` | `8192` | Fallback output token cap when a client omits `max_tokens`. |
+| `--model-name <id>` | `Muse-Glimmer-1.5-30B` | Name advertised for the primary model in `/v1/models`, `/props`, and the WebUI picker. |
+| `--topology <mode>` | `tp2` | Multi-GPU layout for CUDA (`tp2` splits across 2 GPUs; `single` uses 1 GPU). Accepted on Metal too for CLI symmetry (Metal always runs on unified memory). |
+| `--host` / `--port` | `0.0.0.0` / `8080` | Bind address and port for both the API and the embedded WebUI. |
+| `--webui-dir <dir>` | embedded | Optional override directory if you want to serve a custom WebUI build instead of the built-in bundle. |
+
+---
+
 ## Packing & Verification
 
 ### Packing Directly From Official Meta Checkpoints
