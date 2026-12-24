@@ -335,9 +335,21 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     // Load at scale=0.0 for primary stock model and expose a zero-RAM alias at `cvec_scale`!
                     eng.attach_cvec(cpath, 0.0)?;
-                    let alias = cvec_alias
-                        .clone()
-                        .unwrap_or_else(|| format!("{model_name}-Uncensored"));
+                    let alias = cvec_alias.clone().unwrap_or_else(|| {
+                        // Place `Uncensored` before a trailing `-<N>B` size tag so llama.cpp WebUI's
+                        // model-ID parser renders `<Model>-Uncensored [30B]` instead of hiding it.
+                        if let Some((head, tail)) = model_name.rsplit_once('-') {
+                            let is_param_tag = tail.len() >= 2
+                                && (tail.ends_with('B') || tail.ends_with('b'))
+                                && tail[..tail.len() - 1]
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c == '.');
+                            if is_param_tag {
+                                return format!("{head}-Uncensored-{tail}");
+                            }
+                        }
+                        format!("{model_name}-Uncensored")
+                    });
                     (0.0, vec![(alias, cvec_scale)])
                 }
             } else {
