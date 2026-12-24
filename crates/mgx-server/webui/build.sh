@@ -23,6 +23,9 @@ cd "$tmp/llama.cpp/ui/apps/chat"
 if [ -f src/lib/constants/pwa.constants.ts ]; then
   sed -i "s|'Local AI chat interface powered by llama.cpp'|'Local Muse-Glimmer chat with mgx (web UI from llama.cpp)'|" src/lib/constants/pwa.constants.ts || true
 fi
+if [ -f "$here/patch_mobile_ui.py" ]; then
+  python3 "$here/patch_mobile_ui.py" .
+fi
 NODE_ENV=development npm ci --no-audit --no-fund --include=dev
 # llama.cpp draws its logo from @ggml-org/llama-brand: brand.py puts the mgx mark into every icon and favicon there.
 brand=node_modules/@ggml-org/llama-brand/logo/svg
