@@ -146,6 +146,21 @@ hf download lxe/Muse-Glimmer-1.5-30B-mgx --local-dir ./mgx-models
   --host 0.0.0.0 --port 8085
 ```
 
+#### Optional: Multi-Resident Model Routing (`--extra-model`, 0 ms Switching)
+
+On high-RAM Apple Silicon systems, pass one or more `--extra-model` specs to keep multiple Muse-Glimmer finetunes resident simultaneously (each with its own matched DFlash-2 drafter, independent KV prefix cache, and inherited vision tower) and route by the request's `model` field across `/v1/chat/completions`, `/v1/messages`, and `/v1/models`:
+
+```bash
+./target/release/mgx serve \
+  --model ./mgx-models/muse-glimmer-1.5-30b-int4.mgx \
+  --draft ./mgx-models/muse-glimmer-1.5-30b-dflash2-int4.mgx \
+  --vision ./mgx-models/muse-glimmer-1.5-30b-vision-bf16.mgx \
+  --model-name Muse-Glimmer-1.5-30B \
+  --extra-model "Amuse-Glummer-30B-v1=./mgx-models/amuse-glummer-30b-v1-int4.mgx,draft=./mgx-models/amuse-glummer-30b-v1-dflash2-int4.mgx,effort=medium" \
+  --ctx 1048576 --effort low --spec-mode ze --burst-edit \
+  --host 0.0.0.0 --port 8085
+```
+
 #### Optional: Enabling Layer-1 Sparse Engram Graft V3 (Metal)
 
 Download the `156 MiB` adapter ([`nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3)) and point `--engram-tables` at a directory containing DeepSeek-V4.1's Layer-1 shard (`model-00047-of-00048.safetensors`) + `tokenizer.json`:
@@ -189,7 +204,7 @@ Open **`http://localhost:<port>/`** (`8085` or `8080` above) for the embedded We
 
 ```bash
 python3 quant/pack_mgx.py int4 --src /path/to/Muse-Glimmer-1.5-30B-INT4 --out muse-glimmer-1.5-30b-int4.mgx
-python3 quant/pack_mgx.py dflash2 --src /path/to/Muse-Glimmer-1.5-30B-INT4-assistant --out muse-glimmer-1.5-30b-dflash2-int4.mgx
+python3 quant/pack_mgx.py dflash2-int4 --src /path/to/Muse-Glimmer-1.5-30B-INT4-assistant --out muse-glimmer-1.5-30b-dflash2-int4.mgx
 python3 quant/pack_mgx.py vision-bf16 --src /path/to/Muse-Glimmer-1.5-30B --out muse-glimmer-1.5-30b-vision-bf16.mgx
 ```
 

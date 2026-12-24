@@ -56,9 +56,33 @@ pub struct ServeConfig {
     pub webui_dir: Option<PathBuf>,
 }
 
+/// A fully loaded resident model instance hosted inside `mgx serve`.
+pub struct ResidentModel {
+    pub id: String,
+    pub eng: MgxEngine,
+    pub tok: Tokenizer,
+    pub ctx: usize,
+    pub default_effort: ReasoningEffort,
+    pub has_dflash2: bool,
+    pub has_vision: bool,
+    pub has_engram: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ModelMeta {
+    id: String,
+    tok: Arc<Tokenizer>,
+    ctx: usize,
+    default_effort: ReasoningEffort,
+    has_dflash2: bool,
+    has_vision: bool,
+    has_engram: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct LiveStats {
     state: &'static str,
+    active_model: String,
     prompt_tokens: usize,
     cached_prompt_tokens: usize,
     decoded_tokens: usize,
@@ -90,6 +114,7 @@ enum StreamEvent {
 }
 
 struct GenJob {
+    model_idx: usize,
     prompt_ids: Vec<u32>,
     images: Vec<ImageInput>,
     max_tokens: usize,
@@ -102,9 +127,39 @@ struct GenJob {
 
 struct AppState {
     cfg: ServeConfig,
-    tok: Arc<Tokenizer>,
+    models: Vec<ModelMeta>,
     job_tx: mpsc::UnboundedSender<GenJob>,
     stats: Arc<Mutex<LiveStats>>,
+}
+
+impl AppState {
+    /// Route a requested `model` string to one of the resident models.
+    /// Exact match -> case-insensitive match -> basename after `/` match -> primary model 0.
+    fn resolve_model(&self, requested: Option<&str>) -> (usize, &ModelMeta) {
+        let req = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s,
+            None => return (0, &self.models[0]),
+        };
+        if let Some((i, m)) = self.models.iter().enumerate().find(|(_, m)| m.id == req) {
+            return (i, m);
+        }
+        if let Some((i, m)) = self
+            .models
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.id.eq_ignore_ascii_case(req))
+        {
+            return (i, m);
+        }
+        let req_tail = req.rsplit('/').next().unwrap_or(req);
+        if let Some((i, m)) = self.models.iter().enumerate().find(|(_, m)| {
+            let m_tail = m.id.rsplit('/').next().unwrap_or(&m.id);
+            m_tail.eq_ignore_ascii_case(req_tail)
+        }) {
+            return (i, m);
+        }
+        (0, &self.models[0])
+    }
 }
 
 fn unix_ts() -> u64 {
@@ -120,26 +175,50 @@ fn req_id(prefix: &str) -> String {
     format!("{prefix}-{}-{n}", unix_ts())
 }
 
-/// Spawn the dedicated OS thread owning `MgxEngine` (CUDA contexts are thread-affine).
-fn spawn_engine_worker(
-    mut eng: MgxEngine,
+struct WorkerSlot {
+    id: String,
+    eng: MgxEngine,
     tok: Arc<Tokenizer>,
+    cached_tokens: Vec<u32>,
+    suffix_drafter: SuffixDrafterV5,
+}
+
+/// Spawn the dedicated OS thread owning all resident `MgxEngine` instances (CUDA/Metal thread-affine).
+/// Each resident model retains its own independent KV prefix cache and SuffixDrafterV5 for 0 ms switching!
+fn spawn_engine_worker(
+    models: Vec<(String, MgxEngine, Arc<Tokenizer>)>,
     burst_edit: bool,
     spec_mode: SpecMode,
     stats: Arc<Mutex<LiveStats>>,
 ) -> mpsc::UnboundedSender<GenJob> {
     let (tx, mut rx) = mpsc::unbounded_channel::<GenJob>();
     std::thread::spawn(move || {
-        let mut cached_tokens: Vec<u32> = Vec::new();
-        let mut suffix_drafter = SuffixDrafterV5::new(tok.clone());
+        let mut slots: Vec<WorkerSlot> = models
+            .into_iter()
+            .map(|(id, eng, tok)| {
+                let suffix_drafter = SuffixDrafterV5::new(tok.clone());
+                WorkerSlot {
+                    id,
+                    eng,
+                    tok,
+                    cached_tokens: Vec::new(),
+                    suffix_drafter,
+                }
+            })
+            .collect();
         while let Some(job) = rx.blocking_recv() {
+            let idx = job.model_idx.min(slots.len().saturating_sub(1));
+            let slot = &mut slots[idx];
+            if let Ok(mut st) = stats.lock() {
+                st.active_model = slot.id.clone();
+            }
             let res = run_single_job(
-                &mut eng,
-                &tok,
+                &mut slot.eng,
+                &slot.tok,
                 burst_edit,
                 spec_mode,
-                &mut cached_tokens,
-                &mut suffix_drafter,
+                &mut slot.cached_tokens,
+                &mut slot.suffix_drafter,
                 &stats,
                 &job,
             );
@@ -919,17 +998,30 @@ async fn health() -> Response {
 }
 
 async fn list_models(State(st): State<Arc<AppState>>) -> Response {
+    let created = unix_ts();
+    let data: Vec<Value> = st
+        .models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "model": m.id,
+                "object": "model",
+                "created": created,
+                "owned_by": "mgx",
+                "context_window": m.ctx,
+                "capabilities": {
+                    "vision": m.has_vision,
+                    "dflash2": m.has_dflash2,
+                    "engram": m.has_engram,
+                },
+                "status": { "value": "loaded" }
+            })
+        })
+        .collect();
     axum::Json(json!({
         "object": "list",
-        "data": [{
-            "id": st.cfg.model_name,
-            "model": st.cfg.model_name,
-            "object": "model",
-            "created": unix_ts(),
-            "owned_by": "mgx",
-            "context_window": st.cfg.ctx,
-            "status": { "value": "loaded" }
-        }]
+        "data": data
     }))
     .into_response()
 }
@@ -976,12 +1068,15 @@ async fn props(State(st): State<Arc<AppState>>) -> Response {
 
 async fn slots(State(st): State<Arc<AppState>>) -> Response {
     let s = st.stats.lock().map(|g| g.clone()).unwrap_or_default();
+    let loaded_models: Vec<&str> = st.models.iter().map(|m| m.id.as_str()).collect();
     axum::Json(json!([{
         "id": 0,
         "n_ctx": st.cfg.ctx,
         "is_processing": s.state != "idle",
         "speculative": st.cfg.has_dflash2,
         "spec_mode": if st.cfg.has_dflash2 { "dflash2" } else { "none" },
+        "active_model": if s.active_model.is_empty() { st.cfg.model_name.as_str() } else { s.active_model.as_str() },
+        "loaded_models": loaded_models,
         "live": {
             "state": s.state,
             "prompt_tokens": s.prompt_tokens,
@@ -1046,8 +1141,9 @@ async fn chat_completions(
     State(st): State<Arc<AppState>>,
     axum::Json(req): axum::Json<ChatReq>,
 ) -> Response {
-    let model = req.model.unwrap_or_else(|| st.cfg.model_name.clone());
-    let (msgs, images) = match parse_openai_messages(&req.messages, st.cfg.has_vision) {
+    let (model_idx, meta) = st.resolve_model(req.model.as_deref());
+    let model = meta.id.clone();
+    let (msgs, images) = match parse_openai_messages(&req.messages, meta.has_vision) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -1076,7 +1172,7 @@ async fn chat_completions(
     };
     let effort = eff_str
         .and_then(ReasoningEffort::from_str_opt)
-        .unwrap_or(st.cfg.default_effort);
+        .unwrap_or(meta.default_effort);
 
     let tools_slice = req.tools.as_deref();
     let has_tools = tools_slice.map_or(false, |t| !t.is_empty());
@@ -1085,7 +1181,7 @@ async fn chat_completions(
 
     let rendered =
         render_chat_prompt_with_tools(&msgs, tools_slice, effort, force_user_recipient);
-    let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
+    let prompt_ids: Vec<u32> = match meta.tok.encode(rendered, false) {
         Ok(enc) => enc.get_ids().to_vec(),
         Err(e) => {
             return (
@@ -1113,6 +1209,7 @@ async fn chat_completions(
     if st
         .job_tx
         .send(GenJob {
+            model_idx,
             prompt_ids,
             images,
             max_tokens,
@@ -1380,7 +1477,8 @@ async fn anthropic_messages(
     State(st): State<Arc<AppState>>,
     axum::Json(req): axum::Json<AnthropicReq>,
 ) -> Response {
-    let model = req.model.unwrap_or_else(|| st.cfg.model_name.clone());
+    let (model_idx, meta) = st.resolve_model(req.model.as_deref());
+    let model = meta.id.clone();
     let mut msgs = Vec::new();
     if let Some(sys) = &req.system {
         let s = extract_text(sys);
@@ -1392,7 +1490,7 @@ async fn anthropic_messages(
             });
         }
     }
-    let (parsed_msgs, images) = match parse_openai_messages(&req.messages, st.cfg.has_vision) {
+    let (parsed_msgs, images) = match parse_openai_messages(&req.messages, meta.has_vision) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -1409,8 +1507,8 @@ async fn anthropic_messages(
         Some("enabled") => false,
         _ => st.cfg.default_no_think,
     };
-    let rendered = render_chat_prompt(&msgs, st.cfg.default_effort, no_think);
-    let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
+    let rendered = render_chat_prompt(&msgs, meta.default_effort, no_think);
+    let prompt_ids: Vec<u32> = match meta.tok.encode(rendered, false) {
         Ok(enc) => enc.get_ids().to_vec(),
         Err(e) => {
             return (
@@ -1435,6 +1533,7 @@ async fn anthropic_messages(
     if st
         .job_tx
         .send(GenJob {
+            model_idx,
             prompt_ids,
             images,
             max_tokens,
@@ -1593,17 +1692,43 @@ async fn anthropic_messages(
     }
 }
 
-pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<()> {
-    let tok = Arc::new(tok);
+pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()> {
+    anyhow::ensure!(!resident.is_empty(), "serve requires at least one loaded model");
+    let mut metas = Vec::with_capacity(resident.len());
+    let mut worker_models = Vec::with_capacity(resident.len());
+    for m in resident {
+        let tok = Arc::new(m.tok);
+        metas.push(ModelMeta {
+            id: m.id.clone(),
+            tok: tok.clone(),
+            ctx: m.ctx,
+            default_effort: m.default_effort,
+            has_dflash2: m.has_dflash2,
+            has_vision: m.has_vision,
+            has_engram: m.has_engram,
+        });
+        worker_models.push((m.id, m.eng, tok));
+    }
+
     let stats = Arc::new(Mutex::new(LiveStats {
         state: "idle",
+        active_model: metas[0].id.clone(),
         ..Default::default()
     }));
-    let job_tx = spawn_engine_worker(eng, tok.clone(), cfg.burst_edit, cfg.spec_mode, stats.clone());
+    let job_tx = spawn_engine_worker(worker_models, cfg.burst_edit, cfg.spec_mode, stats.clone());
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    let model_list: Vec<String> = metas
+        .iter()
+        .map(|m| {
+            format!(
+                "{}(ctx={},df2={},vis={},eng={})",
+                m.id, m.ctx, m.has_dflash2, m.has_vision, m.has_engram
+            )
+        })
+        .collect();
     let st = Arc::new(AppState {
         cfg,
-        tok,
+        models: metas,
         job_tx,
         stats,
     });
@@ -1622,8 +1747,10 @@ pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<(
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!(
-        "[mgx] serving {} on http://{} (ctx={}, dflash2={}, vision={}, burst_edit={}, WebUI embedded at /)",
-        st.cfg.model_name, addr, st.cfg.ctx, st.cfg.has_dflash2, st.cfg.has_vision, st.cfg.burst_edit
+        "[mgx] serving [{}] on http://{} (burst_edit={}, WebUI embedded at /)",
+        model_list.join(", "),
+        addr,
+        st.cfg.burst_edit
     );
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     axum::serve(listener, app)

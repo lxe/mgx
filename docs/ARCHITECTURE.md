@@ -94,12 +94,13 @@ Implemented in [`crates/mgx-core/src/engram.rs`](../crates/mgx-core/src/engram.r
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions (streaming SSE + non-streaming, text + base64/data-URI images, native tool calling, `reasoning_content`) |
 | `POST /v1/messages` | Anthropic Messages API (streaming SSE + non-streaming, text + images, thinking blocks, native `tool_use` / `tool_result`) |
-| `GET /v1/models` | Advertises configured `--model-name` |
+| `GET /v1/models` | Advertises all loaded resident models (primary + `--extra-model` entries) with context window and per-model `vision`/`dflash2`/`engram` capabilities |
 | `GET /props` | Server capabilities including `n_ctx`, default sampling params, and `"modalities": {"vision": true|false}` |
-| `GET /slots` | Active slot status |
+| `GET /slots` | Active slot status, `active_model`, and `loaded_models` |
 | `GET /health` | Readiness health check |
 | `GET /` | Embedded llama.cpp WebUI (or custom `--webui-dir`) |
 
+- **Multi-Resident Model Routing (`--extra-model`):** Each resident model (`name=/path/to/model.mgx[,draft=...][,vision=inherit|none|/path.mgx][,ctx=N][,effort=low|medium|high][,engram=none|inherit]`) holds its own `MgxEngine`, tokenizer, `SuffixDrafterV5`, and KV prefix cache inside the serialized GPU worker thread. Requests route via the `model` field (exact → case-insensitive → basename after `/` → primary fallback) with **0 ms switching** and zero cross-model KV cache eviction.
 - **Native `<atem:function_calls>` Tool Calling:** Supports parallel tool calls, schema-aware argument coercion, and globally unique call IDs with progressive lookup so the KV prefix cache stays 100% hot across multi-turn tool switches.
 - **Automatic KV Prefix Reuse:** Tracks the longest matching prompt token prefix (including multimodal `0x8000_0000 | hash31` image tokens) and reuses existing KV state across turns.
 

@@ -8,7 +8,7 @@ use mgx_server::sampling::{
     verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use mgx_server::server::{serve, ServeConfig};
+use mgx_server::server::{serve, ResidentModel, ServeConfig};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -62,6 +62,10 @@ enum Cmd {
         spec_mode: String,
         #[arg(long)]
         webui_dir: Option<PathBuf>,
+        /// Additional resident model(s) routed via request `model` field (0 ms switching, independent KV cache).
+        /// Format: name=/path/to/model.mgx[,draft=/path/to/dflash2.mgx][,vision=inherit|none|/path.mgx][,ctx=N][,effort=low|medium|high][,engram=none|inherit]
+        #[arg(long = "extra-model")]
+        extra_models: Vec<String>,
     },
     /// Verify exact numerical parity against PyTorch golden_int4.json
     Verify {
@@ -183,6 +187,78 @@ enum Cmd {
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
+struct ExtraModelSpec {
+    name: String,
+    model_path: PathBuf,
+    draft_path: Option<PathBuf>,
+    vision_mode: Option<String>, // None/"inherit" -> inherit top-level --vision; "none" -> off; else path
+    ctx: Option<usize>,
+    effort: Option<ReasoningEffort>,
+    inherit_engram: bool,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn parse_extra_model_spec(spec: &str) -> Result<ExtraModelSpec> {
+    let mut parts = spec.split(',');
+    let first = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty --extra-model spec"))?
+        .trim();
+    let (name, model_path) = first.split_once('=').ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --extra-model {spec:?}: expected `name=/path/to/model.mgx[,draft=...][,vision=...][,ctx=...][,effort=...][,engram=...]`"
+        )
+    })?;
+    let name = name.trim().to_string();
+    let model_path = PathBuf::from(model_path.trim());
+    anyhow::ensure!(!name.is_empty(), "--extra-model name cannot be empty");
+
+    let mut out = ExtraModelSpec {
+        name,
+        model_path,
+        draft_path: None,
+        vision_mode: None,
+        ctx: None,
+        effort: None,
+        inherit_engram: false,
+    };
+    for kv in parts {
+        let kv = kv.trim();
+        if kv.is_empty() {
+            continue;
+        }
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("invalid --extra-model option {kv:?}: expected key=value"))?;
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "draft" => out.draft_path = Some(PathBuf::from(v)),
+            "vision" => out.vision_mode = Some(v.to_string()),
+            "ctx" => {
+                out.ctx = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| anyhow::anyhow!("invalid ctx={v:?} in --extra-model: {e}"))?,
+                )
+            }
+            "effort" => {
+                out.effort = Some(
+                    ReasoningEffort::from_str_opt(v)
+                        .ok_or_else(|| anyhow::anyhow!("invalid effort={v:?} in --extra-model"))?,
+                )
+            }
+            "engram" => match v {
+                "inherit" | "true" | "1" => out.inherit_engram = true,
+                "none" | "false" | "0" => out.inherit_engram = false,
+                _ => anyhow::bail!("invalid engram={v:?} in --extra-model (expected inherit|none)"),
+            },
+            other => anyhow::bail!("unknown --extra-model key {other:?}"),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Serve {
@@ -203,14 +279,19 @@ fn run(cli: Cli) -> Result<()> {
             burst_edit,
             spec_mode,
             webui_dir,
+            extra_models,
         } => {
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let default_effort =
+                ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);
+
+            // 1. Load primary resident model
             let mgx = MgxFile::open(&model)?;
             let tok_json = mgx
                 .tokenizer_json()
                 .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?;
             let tok = Tokenizer::from_bytes(tok_json.as_bytes())
                 .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
-            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
             let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
             if let Some(dpath) = &draft {
                 let d_mgx = MgxFile::open(dpath)?;
@@ -224,12 +305,12 @@ fn run(cli: Cli) -> Result<()> {
                 eng.attach_engram_graft(gpath, tdir, engram_alpha, tok_json)?;
             }
             let cfg = ServeConfig {
-                model_name,
+                model_name: model_name.clone(),
                 host,
                 port,
                 ctx,
                 default_max_tokens,
-                default_effort: ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low),
+                default_effort,
                 default_no_think: no_think,
                 burst_edit,
                 spec_mode: SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe),
@@ -237,8 +318,72 @@ fn run(cli: Cli) -> Result<()> {
                 has_vision: eng.supports_vision(),
                 webui_dir,
             };
+            let mut resident = Vec::with_capacity(1 + extra_models.len());
+            resident.push(ResidentModel {
+                id: model_name,
+                has_dflash2: eng.has_dflash2(),
+                has_vision: eng.supports_vision(),
+                has_engram: eng.has_engram_graft(),
+                eng,
+                tok,
+                ctx,
+                default_effort,
+            });
+
+            // 2. Load any additional resident models for 0 ms request-routed switching
+            for raw_spec in &extra_models {
+                let spec = parse_extra_model_spec(raw_spec)?;
+                let m_ctx = spec.ctx.unwrap_or(ctx);
+                let m_effort = spec.effort.unwrap_or(default_effort);
+                eprintln!(
+                    "[mgx] Loading extra resident model `{}` from {} (ctx={})...",
+                    spec.name,
+                    spec.model_path.display(),
+                    m_ctx
+                );
+                let e_mgx = MgxFile::open(&spec.model_path)?;
+                let e_tok_json = e_mgx
+                    .tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in {}", spec.model_path.display()))?;
+                let e_tok = Tokenizer::from_bytes(e_tok_json.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("tokenizer ({}): {e}", spec.name))?;
+                let mut e_eng = mgx_server::backend::MgxEngine::load(&e_mgx, topo, m_ctx)?;
+                if let Some(dpath) = &spec.draft_path {
+                    let d_mgx = MgxFile::open(dpath)?;
+                    e_eng.attach_dflash2(&e_mgx, &d_mgx)?;
+                }
+                match spec.vision_mode.as_deref() {
+                    Some("none") => {}
+                    None | Some("inherit") => {
+                        if let Some(vpath) = &vision {
+                            let v_mgx = MgxFile::open(vpath)?;
+                            e_eng.attach_vision(&v_mgx)?;
+                        }
+                    }
+                    Some(vpath) => {
+                        let v_mgx = MgxFile::open(vpath)?;
+                        e_eng.attach_vision(&v_mgx)?;
+                    }
+                }
+                if spec.inherit_engram {
+                    if let (Some(gpath), Some(tdir)) = (&engram_graft, &engram_tables) {
+                        e_eng.attach_engram_graft(gpath, tdir, engram_alpha, e_tok_json)?;
+                    }
+                }
+                resident.push(ResidentModel {
+                    id: spec.name,
+                    has_dflash2: e_eng.has_dflash2(),
+                    has_vision: e_eng.supports_vision(),
+                    has_engram: e_eng.has_engram_graft(),
+                    eng: e_eng,
+                    tok: e_tok,
+                    ctx: m_ctx,
+                    default_effort: m_effort,
+                });
+            }
+
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(serve(cfg, eng, tok))
+            rt.block_on(serve(cfg, resident))
         }
         Cmd::Verify {
             model,
