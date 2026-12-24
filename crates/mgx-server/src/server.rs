@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1798,6 +1798,7 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
         .route("/v1/streams", get(no_streams))
         .route("/v1/streams/lookup", post(no_streams))
         .fallback(get(webui_asset))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(st.clone());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
