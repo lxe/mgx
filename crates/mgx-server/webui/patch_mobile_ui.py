@@ -174,3 +174,67 @@ patch_file(
         ),
     ],
 )
+
+# 5. settings-advanced-layout.constants.ts: expose Sampling & Penalties directly in Settings (desktop + mobile)
+patch_file(
+    "src/lib/constants/settings-advanced-layout.constants.ts",
+    [
+        (
+            "import Code from '@lucide/svelte/icons/code';",
+            "import Code from '@lucide/svelte/icons/code';\nimport Funnel from '@lucide/svelte/icons/funnel';",
+        ),
+        (
+            "const HIDDEN_REGISTRY_SLUGS: readonly string[] = [SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES];",
+            "const HIDDEN_REGISTRY_SLUGS: readonly string[] = [];",
+        ),
+        (
+            "\t{\n\t\tgroups: [\n\t\t\t{ keys: [SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS], title: 'Hugging Face' },",
+            """\t{
+\t\tgroups: [
+\t\t\t{
+\t\t\t\tkeys: [
+\t\t\t\t\tSETTINGS_KEYS.TEMPERATURE,
+\t\t\t\t\tSETTINGS_KEYS.TOP_P,
+\t\t\t\t\tSETTINGS_KEYS.TOP_K,
+\t\t\t\t\tSETTINGS_KEYS.MIN_P,
+\t\t\t\t\tSETTINGS_KEYS.MAX_TOKENS
+\t\t\t\t],
+\t\t\t\ttitle: 'Sampling'
+\t\t\t},
+\t\t\t{
+\t\t\t\tkeys: [
+\t\t\t\t\tSETTINGS_KEYS.REPEAT_PENALTY,
+\t\t\t\t\tSETTINGS_KEYS.REPEAT_LAST_N,
+\t\t\t\t\tSETTINGS_KEYS.PRESENCE_PENALTY,
+\t\t\t\t\tSETTINGS_KEYS.FREQUENCY_PENALTY
+\t\t\t\t],
+\t\t\t\ttitle: 'Penalties'
+\t\t\t},
+\t\t\t{
+\t\t\t\tisAdvanced: true,
+\t\t\t\tkeys: [
+\t\t\t\t\tSETTINGS_KEYS.SAMPLERS,
+\t\t\t\t\tSETTINGS_KEYS.TYP_P,
+\t\t\t\t\tSETTINGS_KEYS.DYNATEMP_RANGE,
+\t\t\t\t\tSETTINGS_KEYS.DYNATEMP_EXPONENT,
+\t\t\t\t\tSETTINGS_KEYS.XTC_PROBABILITY,
+\t\t\t\t\tSETTINGS_KEYS.XTC_THRESHOLD,
+\t\t\t\t\tSETTINGS_KEYS.DRY_MULTIPLIER,
+\t\t\t\t\tSETTINGS_KEYS.DRY_BASE,
+\t\t\t\t\tSETTINGS_KEYS.DRY_ALLOWED_LENGTH,
+\t\t\t\t\tSETTINGS_KEYS.DRY_PENALTY_LAST_N,
+\t\t\t\t\tSETTINGS_KEYS.BACKEND_SAMPLING
+\t\t\t\t],
+\t\t\t\ttitle: 'Advanced samplers'
+\t\t\t}
+\t\t],
+\t\ticon: Funnel,
+\t\tslug: SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES,
+\t\ttitle: SETTINGS_SECTION_TITLES.SAMPLING_PENALTIES
+\t},
+\t{
+\t\tgroups: [
+\t\t\t{ keys: [SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS], title: 'Hugging Face' },""",
+        ),
+    ],
+)

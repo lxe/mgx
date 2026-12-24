@@ -81,6 +81,7 @@ struct ModelMeta {
     tok: Arc<Tokenizer>,
     ctx: usize,
     default_effort: ReasoningEffort,
+    default_params: SampleParams,
     has_dflash2: bool,
     has_vision: bool,
     has_engram: bool,
@@ -1052,10 +1053,16 @@ struct PropsQuery {
     model: Option<String>,
 }
 
+#[inline]
+fn round4(v: f32) -> f64 {
+    ((v as f64) * 10000.0).round() / 10000.0
+}
+
 async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>) -> Response {
     let busy = st.stats.lock().map(|s| s.state != "idle").unwrap_or(false);
     let is_router_root = st.models.len() > 1 && q.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none();
     let (_, meta) = st.resolve_model(q.model.as_deref());
+    let dp = meta.default_params;
     axum::Json(json!({
         "default_generation_settings": {
             "id": 0,
@@ -1066,18 +1073,18 @@ async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>) -> 
             "params": {
                 "n_predict": -1,
                 "seed": -1,
-                "temperature": 1.0,
-                "top_k": 64,
-                "top_p": 0.95,
-                "min_p": 0.02,
-                "repeat_penalty": 1.0,
-                "repeat_last_n": 64,
-                "presence_penalty": 0.0,
-                "frequency_penalty": 0.0,
+                "temperature": round4(dp.temperature),
+                "top_k": dp.top_k,
+                "top_p": round4(dp.top_p),
+                "min_p": round4(dp.min_p),
+                "repeat_penalty": round4(dp.repeat_penalty),
+                "repeat_last_n": dp.repeat_last_n,
+                "presence_penalty": round4(dp.presence_penalty),
+                "frequency_penalty": round4(dp.frequency_penalty),
                 "max_tokens": st.cfg.default_max_tokens,
                 "stream": true,
                 "stop": [],
-                "samplers": ["top_k", "top_p", "min_p", "temperature"],
+                "samplers": ["penalties", "top_k", "min_p", "top_p", "temperature"],
                 "reasoning_in_content": false,
                 "timings_per_token": false,
                 "lora": []
@@ -1093,7 +1100,9 @@ async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>) -> 
         "bos_token": "<|begin_of_text|>",
         "eos_token": "<|eot|>",
         "build_info": concat!("mgx ", env!("CARGO_PKG_VERSION")),
-        "ui_settings": {}
+        "ui_settings": {
+            "showAdvancedSettings": true
+        }
     }))
     .into_response()
 }
@@ -1257,7 +1266,7 @@ async fn chat_completions(
         }
     };
 
-    let def = SampleParams::default();
+    let def = meta.default_params;
     let params = SampleParams {
         temperature: req.temperature.unwrap_or(def.temperature),
         top_p: req.top_p.unwrap_or(def.top_p),
@@ -1601,7 +1610,7 @@ async fn anthropic_messages(
         }
     };
 
-    let def = SampleParams::default();
+    let def = meta.default_params;
     let params = SampleParams {
         temperature: req.temperature.unwrap_or(def.temperature),
         top_p: req.top_p.unwrap_or(def.top_p),
@@ -1783,6 +1792,7 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
     let mut worker_models = Vec::with_capacity(resident.len());
     for (slot_idx, m) in resident.into_iter().enumerate() {
         let tok = Arc::new(m.tok);
+        let default_params = SampleParams::for_model(&m.id, m.cvec_scale);
         metas.push(ModelMeta {
             id: m.id.clone(),
             slot_idx,
@@ -1790,11 +1800,13 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
             tok: tok.clone(),
             ctx: m.ctx,
             default_effort: m.default_effort,
+            default_params,
             has_dflash2: m.has_dflash2,
             has_vision: m.has_vision,
             has_engram: m.has_engram,
         });
         for (alias_id, alias_scale) in m.cvec_aliases {
+            let alias_params = SampleParams::for_model(&alias_id, alias_scale);
             metas.push(ModelMeta {
                 id: alias_id,
                 slot_idx,
@@ -1802,6 +1814,7 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
                 tok: tok.clone(),
                 ctx: m.ctx,
                 default_effort: m.default_effort,
+                default_params: alias_params,
                 has_dflash2: m.has_dflash2,
                 has_vision: m.has_vision,
                 has_engram: m.has_engram,

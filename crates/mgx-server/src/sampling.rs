@@ -498,12 +498,12 @@ pub struct SampleParams {
 
 impl Default for SampleParams {
     fn default() -> Self {
-        // Meta Muse-Glimmer-1.5-30B defaults + light min_p=0.02 to prune multilingual tail noise!
+        // Meta Muse-Glimmer-1.5-30B calibrated base + min_p=0.05 to prune 202K-vocab tail noise.
         Self {
             temperature: 1.0,
             top_p: 0.95,
             top_k: 64,
-            min_p: 0.02,
+            min_p: 0.05,
             repeat_penalty: 1.0,
             repeat_last_n: 64,
             presence_penalty: 0.0,
@@ -514,6 +514,41 @@ impl Default for SampleParams {
 }
 
 impl SampleParams {
+    /// Favorable default sampling parameters tailored per resident model profile:
+    /// - Creative/RP fine-tunes (`Amuse-Glummer`): `T=0.85, top_p=0.95, top_k=40, min_p=0.05, repeat_penalty=1.05`
+    /// - Refusal-direction cvec aliases (`Uncensored` / `cvec_scale != 0`): `T=0.90, top_p=0.95, top_k=50, min_p=0.05, repeat_penalty=1.02`
+    /// - Stock `Muse-Glimmer-1.5-30B`: Meta calibrated `T=1.0, top_p=0.95, top_k=64, min_p=0.05, repeat_penalty=1.0`
+    pub fn for_model(model_id: &str, cvec_scale: f32) -> Self {
+        let lower = model_id.to_ascii_lowercase();
+        if lower.contains("amuse") || lower.contains("glummer") {
+            Self {
+                temperature: 0.85,
+                top_p: 0.95,
+                top_k: 40,
+                min_p: 0.05,
+                repeat_penalty: 1.05,
+                repeat_last_n: 64,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                seed: 42,
+            }
+        } else if cvec_scale.abs() > 1e-6 || lower.contains("uncensored") || lower.contains("abliterat") {
+            Self {
+                temperature: 0.9,
+                top_p: 0.95,
+                top_k: 50,
+                min_p: 0.05,
+                repeat_penalty: 1.02,
+                repeat_last_n: 64,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                seed: 42,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
     #[inline]
     pub fn has_penalties(&self) -> bool {
         self.repeat_last_n > 0
