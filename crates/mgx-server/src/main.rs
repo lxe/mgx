@@ -894,6 +894,7 @@ fn run(cli: Cli) -> Result<()> {
                 top_p,
                 top_k,
                 seed,
+                ..SampleParams::default()
             };
             let mut rng = XorShift64::new(seed);
             let t0 = Instant::now();
@@ -1008,6 +1009,7 @@ fn run(cli: Cli) -> Result<()> {
                             &v_out,
                             block_start,
                             &sp,
+                            &[],
                             smode == SpecMode::TreeMze,
                         );
                         let tc = Instant::now();

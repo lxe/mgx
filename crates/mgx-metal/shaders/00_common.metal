@@ -146,7 +146,9 @@ kernel void postnorm_res_prenorm_gsum(
     device bfloat*       rrow = h_res + ulong(tgid) * H;
     device const bfloat* srow = sub_out + ulong(tgid) * H;
 
-    threadgroup float smem[8];
+    threadgroup float smem_post[8];
+    threadgroup float smem_dot[8];
+    threadgroup float smem_pre[8];
 
     // Pass 1: RMS of sub_out
     float ss_post = 0.0f;
@@ -155,9 +157,9 @@ kernel void postnorm_res_prenorm_gsum(
         ss_post += dot(sv, sv);
     }
     ss_post = simd_sum(ss_post);
-    if (lane == 0u) smem[sg] = ss_post;
+    if (lane == 0u) smem_post[sg] = ss_post;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot_post = (lane < 8u) ? smem[lane] : 0.0f;
+    float tot_post = (lane < 8u) ? smem_post[lane] : 0.0f;
     tot_post = simd_sum(tot_post);
     float inv_post = rsqrt(tot_post / float(H) + P.eps0);
 
@@ -187,9 +189,9 @@ kernel void postnorm_res_prenorm_gsum(
             dot_v += dot(float4(rnew), dv);
         }
         dot_v = simd_sum(dot_v);
-        if (lane == 0u) smem[sg] = dot_v;
+        if (lane == 0u) smem_dot[sg] = dot_v;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot_dot = (lane < 8u) ? smem[lane] : 0.0f;
+        float tot_dot = (lane < 8u) ? smem_dot[lane] : 0.0f;
         tot_dot = simd_sum(tot_dot);
         float proj = P.cvec_scale * tot_dot;
 
@@ -208,9 +210,9 @@ kernel void postnorm_res_prenorm_gsum(
     uint out_t = P.norm_last_only ? 0u : tgid;
 
     ss_pre = simd_sum(ss_pre);
-    if (lane == 0u) smem[sg] = ss_pre;
+    if (lane == 0u) smem_pre[sg] = ss_pre;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot_pre = (lane < 8u) ? smem[lane] : 0.0f;
+    float tot_pre = (lane < 8u) ? smem_pre[lane] : 0.0f;
     tot_pre = simd_sum(tot_pre);
     float inv_pre = rsqrt(tot_pre / float(H) + P.eps1);
 

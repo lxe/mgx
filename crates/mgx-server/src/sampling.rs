@@ -242,9 +242,24 @@ pub fn verify_ze_tree16(
     v_out: &[Vec<(u32, f32)>],
     abs_pos: usize,
     params: &SampleParams,
+    recent_history: &[u32],
     monotone: bool,
 ) -> (Vec<usize>, Vec<u32>, u32) {
     let greedy = params.temperature <= 1e-5;
+    let has_pen = params.has_penalties();
+    let collect_ancestors = |node: usize| -> Vec<u32> {
+        let mut anc = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+        let mut cur = node;
+        loop {
+            anc.push(tree.tokens[cur]);
+            if cur == 0 {
+                break;
+            }
+            cur = tree.parents[cur] as usize;
+        }
+        anc.reverse();
+        anc
+    };
     if !monotone || greedy {
         let mut path = Vec::with_capacity(DFLASH_BLOCK_SIZE);
         let mut acc_toks = Vec::with_capacity(DFLASH_NUM_SLOTS);
@@ -252,7 +267,8 @@ pub fn verify_ze_tree16(
         let mut cur = 0usize;
         let mut depth = 0usize;
         loop {
-            let p_dist = target_dist(&v_out[cur], params.temperature, params.top_k, params.top_p);
+            let extra = if has_pen { collect_ancestors(cur) } else { Vec::new() };
+            let p_dist = target_dist_with_params(&v_out[cur], params, recent_history, &extra);
             let z = if greedy {
                 p_dist[0].0
             } else {
@@ -288,7 +304,8 @@ pub fn verify_ze_tree16(
             continue;
         }
         let d = tree.depths[u] as usize;
-        let pd = target_dist(&v_out[u], params.temperature, params.top_k, params.top_p);
+        let extra = if has_pen { collect_ancestors(u) } else { Vec::new() };
+        let pd = target_dist_with_params(&v_out[u], params, recent_history, &extra);
         let (zu, pzu) = exp_race_draw(&pd, params.seed, abs_pos + d);
         z_draws[u] = (zu, pzu);
 
@@ -338,15 +355,22 @@ pub fn verify_linear_ze(
     v_out: &[Vec<(u32, f32)>],
     abs_pos: usize,
     params: &SampleParams,
+    recent_history: &[u32],
+    anchor: u32,
     monotone: bool,
 ) -> (Vec<u32>, u32) {
     let n = draft_ids.len();
     debug_assert_eq!(v_out.len(), n + 1);
     let greedy = params.temperature <= 1e-5;
+    let has_pen = params.has_penalties();
     let mut acc_toks = Vec::with_capacity(n);
+    let mut extra = Vec::with_capacity(n + 1);
+    if has_pen {
+        extra.push(anchor);
+    }
 
     for j in 0..n {
-        let pd = target_dist(&v_out[j], params.temperature, params.top_k, params.top_p);
+        let pd = target_dist_with_params(&v_out[j], params, recent_history, &extra);
         let (zj, pzj) = if greedy {
             pd[0]
         } else {
@@ -363,12 +387,15 @@ pub fn verify_linear_ze(
         };
         if ok {
             acc_toks.push(dt);
+            if has_pen {
+                extra.push(dt);
+            }
         } else {
             return (acc_toks, zj);
         }
     }
 
-    let pd_last = target_dist(&v_out[n], params.temperature, params.top_k, params.top_p);
+    let pd_last = target_dist_with_params(&v_out[n], params, recent_history, &extra);
     let bonus = if greedy {
         pd_last[0].0
     } else {
@@ -461,34 +488,119 @@ pub struct SampleParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: u64,
 }
 
 impl Default for SampleParams {
     fn default() -> Self {
-        // Exact Meta Muse-Glimmer-1.5-30B generation_config.json defaults!
+        // Meta Muse-Glimmer-1.5-30B defaults + light min_p=0.02 to prune multilingual tail noise!
         Self {
             temperature: 1.0,
             top_p: 0.95,
             top_k: 64,
+            min_p: 0.02,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
         }
     }
 }
 
-/// Convert top-64 target logits into a normalized `(token_id, prob)` distribution.
-pub fn target_dist(top: &[(u32, f32)], temperature: f32, top_k: usize, top_p: f32) -> Vec<(u32, f32)> {
+impl SampleParams {
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        self.repeat_last_n > 0
+            && ((self.repeat_penalty - 1.0).abs() > 1e-5
+                || self.presence_penalty.abs() > 1e-5
+                || self.frequency_penalty.abs() > 1e-5)
+    }
+}
+
+/// Convert top-64 target logits into a normalized `(token_id, prob)` distribution
+/// applying optional repeat/presence/frequency penalties, `top_k`, `temperature`, `min_p`, and `top_p`.
+pub fn target_dist_with_params(
+    top: &[(u32, f32)],
+    params: &SampleParams,
+    recent_history: &[u32],
+    extra_recent: &[u32],
+) -> Vec<(u32, f32)> {
     if top.is_empty() {
         return Vec::new();
     }
-    if temperature <= 1e-5 {
-        return vec![(top[0].0, 1.0)];
+
+    let mut adjusted: Vec<(u32, f32)> = if params.has_penalties() {
+        let win = params.repeat_last_n;
+        let total_recent = recent_history.len() + extra_recent.len();
+        let skip = total_recent.saturating_sub(win);
+        let hist_slice = if skip < recent_history.len() {
+            &recent_history[skip..]
+        } else {
+            &[]
+        };
+        let extra_skip = skip.saturating_sub(recent_history.len());
+        let extra_slice = if extra_skip < extra_recent.len() {
+            &extra_recent[extra_skip..]
+        } else {
+            &[]
+        };
+        let mut v: Vec<(u32, f32)> = top
+            .iter()
+            .map(|&(id, mut l)| {
+                let mut cnt = 0u32;
+                for &t in hist_slice {
+                    if t == id {
+                        cnt += 1;
+                    }
+                }
+                for &t in extra_slice {
+                    if t == id {
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    if (params.repeat_penalty - 1.0).abs() > 1e-5 {
+                        if l > 0.0 {
+                            l /= params.repeat_penalty;
+                        } else {
+                            l *= params.repeat_penalty;
+                        }
+                    }
+                    if params.presence_penalty.abs() > 1e-5 {
+                        l -= params.presence_penalty;
+                    }
+                    if params.frequency_penalty.abs() > 1e-5 {
+                        l -= params.frequency_penalty * (cnt as f32);
+                    }
+                }
+                (id, l)
+            })
+            .collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
+    } else {
+        top.to_vec()
+    };
+
+    if params.temperature <= 1e-5 {
+        return vec![(adjusted[0].0, 1.0)];
     }
-    let k = top_k.clamp(1, top.len());
-    let slice = &top[..k];
-    let inv_t = 1.0 / temperature;
-    let max_l = slice[0].1;
-    let mut probs: Vec<(u32, f32)> = slice
+    let k = if params.top_k == 0 {
+        adjusted.len()
+    } else {
+        params.top_k.clamp(1, adjusted.len())
+    };
+    adjusted.truncate(k);
+
+    let inv_t = 1.0 / params.temperature;
+    let max_l = adjusted[0].1;
+    let mut probs: Vec<(u32, f32)> = adjusted
         .iter()
         .map(|&(id, l)| (id, ((l - max_l) * inv_t).exp()))
         .collect();
@@ -496,13 +608,32 @@ pub fn target_dist(top: &[(u32, f32)], temperature: f32, top_k: usize, top_p: f3
     for p in &mut probs {
         p.1 /= sum.max(1e-12);
     }
-    if top_p < 1.0 {
+
+    // min_p filter: prune tail tokens with prob < min_p * p_max (always keep at least top-1!)
+    if params.min_p > 0.0 && probs.len() > 1 {
+        let thresh = probs[0].1 * params.min_p.clamp(0.0, 1.0);
+        let mut keep = 1usize;
+        for (i, &(_, pr)) in probs.iter().enumerate().skip(1) {
+            if pr >= thresh {
+                keep = i + 1;
+            } else {
+                break;
+            }
+        }
+        probs.truncate(keep);
+        let sm: f32 = probs.iter().map(|p| p.1).sum();
+        for p in &mut probs {
+            p.1 /= sm.max(1e-12);
+        }
+    }
+
+    if params.top_p < 1.0 && probs.len() > 1 {
         let mut cum = 0.0f32;
         let mut keep = 0usize;
         for (i, &(_, pr)) in probs.iter().enumerate() {
             cum += pr;
             keep = i + 1;
-            if cum >= top_p {
+            if cum >= params.top_p {
                 break;
             }
         }
@@ -513,6 +644,18 @@ pub fn target_dist(top: &[(u32, f32)], temperature: f32, top_k: usize, top_p: f3
         }
     }
     probs
+}
+
+/// Convert top-64 target logits into a normalized `(token_id, prob)` distribution.
+pub fn target_dist(top: &[(u32, f32)], temperature: f32, top_k: usize, top_p: f32) -> Vec<(u32, f32)> {
+    let params = SampleParams {
+        temperature,
+        top_k,
+        top_p,
+        min_p: 0.0,
+        ..SampleParams::default()
+    };
+    target_dist_with_params(top, &params, &[], &[])
 }
 
 pub fn sample_from_dist(dist: &[(u32, f32)], u: f32) -> u32 {

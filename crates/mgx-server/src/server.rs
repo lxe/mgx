@@ -31,7 +31,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::sampling::{
-    build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
+    build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist_with_params,
     verify_linear_ze, verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
@@ -367,12 +367,7 @@ fn run_single_job(
     }
 
     let mut rng = XorShift64::new(job.params.seed);
-    let p0 = target_dist(
-        &first[first.len() - 1],
-        job.params.temperature,
-        job.params.top_k,
-        job.params.top_p,
-    );
+    let p0 = target_dist_with_params(&first[first.len() - 1], &job.params, cached_tokens, &[]);
     let mut anchor = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
         exp_race_draw(&p0, job.params.seed, eng.pos).0
     } else {
@@ -468,12 +463,7 @@ fn run_single_job(
             n_steps += 1;
             let step = eng.forward(&[anchor])?;
             cached_tokens.push(anchor);
-            let pd = target_dist(
-                &step[0],
-                job.params.temperature,
-                job.params.top_k,
-                job.params.top_p,
-            );
+            let pd = target_dist_with_params(&step[0], &job.params, cached_tokens, &[]);
             anchor = sample_from_dist(&pd, rng.next_f32());
         }
     } else {
@@ -500,6 +490,8 @@ fn run_single_job(
                         &v_out,
                         block_start,
                         &job.params,
+                        cached_tokens,
+                        anchor,
                         spec_mode == SpecMode::TreeMze,
                     );
                     eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
@@ -547,12 +539,7 @@ fn run_single_job(
                 let step = eng.forward(&[anchor])?;
                 eng.commit_dflash_context(1, block_start)?;
                 cached_tokens.push(anchor);
-                let pd = target_dist(
-                    &step[0],
-                    job.params.temperature,
-                    job.params.top_k,
-                    job.params.top_p,
-                );
+                let pd = target_dist_with_params(&step[0], &job.params, cached_tokens, &[]);
                 let next_tok = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
                     exp_race_draw(&pd, job.params.seed, block_start).0
                 } else {
@@ -602,6 +589,7 @@ fn run_single_job(
                     &v_out,
                     block_start,
                     &job.params,
+                    cached_tokens,
                     spec_mode == SpecMode::TreeMze,
                 );
                 eng.commit_verified_tree_dflash(block_start, &acc_path)?;
@@ -640,12 +628,7 @@ fn run_single_job(
             let mut bonus_tok = 0u32;
             let mut rejected = false;
             for j in 0..DFLASH_NUM_SLOTS {
-                let p_dist = target_dist(
-                    &v_out[j],
-                    job.params.temperature,
-                    job.params.top_k,
-                    job.params.top_p,
-                );
+                let p_dist = target_dist_with_params(&v_out[j], &job.params, cached_tokens, &blk[..=j]);
                 let dt = draft_ids[j];
                 if job.params.temperature <= 1e-5 || used_suffix {
                     if p_dist[0].0 == dt {
@@ -675,11 +658,11 @@ fn run_single_job(
                 }
             }
             if !rejected {
-                let p_last = target_dist(
+                let p_last = target_dist_with_params(
                     &v_out[DFLASH_NUM_SLOTS],
-                    job.params.temperature,
-                    job.params.top_k,
-                    job.params.top_p,
+                    &job.params,
+                    cached_tokens,
+                    &blk,
                 );
                 bonus_tok = sample_from_dist(&p_last, rng.next_f32());
             }
@@ -995,9 +978,9 @@ struct ChatReq {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    max_tokens: Option<usize>,
+    max_tokens: Option<i64>,
     #[serde(default)]
-    max_completion_tokens: Option<usize>,
+    max_completion_tokens: Option<i64>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -1005,7 +988,17 @@ struct ChatReq {
     #[serde(default)]
     top_k: Option<usize>,
     #[serde(default)]
-    seed: Option<u64>,
+    min_p: Option<f32>,
+    #[serde(default)]
+    repeat_penalty: Option<f32>,
+    #[serde(default)]
+    repeat_last_n: Option<i64>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<i64>,
     #[serde(default)]
     stop: Option<Value>,
     #[serde(default)]
@@ -1076,11 +1069,15 @@ async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>) -> 
                 "temperature": 1.0,
                 "top_k": 64,
                 "top_p": 0.95,
-                "min_p": 0.0,
+                "min_p": 0.02,
+                "repeat_penalty": 1.0,
+                "repeat_last_n": 64,
+                "presence_penalty": 0.0,
+                "frequency_penalty": 0.0,
                 "max_tokens": st.cfg.default_max_tokens,
                 "stream": true,
                 "stop": [],
-                "samplers": ["top_k", "top_p", "temperature"],
+                "samplers": ["top_k", "top_p", "min_p", "temperature"],
                 "reasoning_in_content": false,
                 "timings_per_token": false,
                 "lora": []
@@ -1265,12 +1262,25 @@ async fn chat_completions(
         temperature: req.temperature.unwrap_or(def.temperature),
         top_p: req.top_p.unwrap_or(def.top_p),
         top_k: req.top_k.unwrap_or(def.top_k),
-        seed: req.seed.unwrap_or_else(|| unix_ts() ^ 0x517c_c1b7),
+        min_p: req.min_p.unwrap_or(def.min_p),
+        repeat_penalty: req.repeat_penalty.unwrap_or(def.repeat_penalty),
+        repeat_last_n: match req.repeat_last_n {
+            Some(n) if n < 0 => meta.ctx,
+            Some(n) => n as usize,
+            None => def.repeat_last_n,
+        },
+        presence_penalty: req.presence_penalty.unwrap_or(def.presence_penalty),
+        frequency_penalty: req.frequency_penalty.unwrap_or(def.frequency_penalty),
+        seed: match req.seed {
+            Some(s) if s >= 0 => s as u64,
+            _ => unix_ts() ^ 0x517c_c1b7,
+        },
     };
-    let max_tokens = req
-        .max_completion_tokens
-        .or(req.max_tokens)
-        .unwrap_or(st.cfg.default_max_tokens);
+    let max_tokens = match req.max_completion_tokens.or(req.max_tokens) {
+        Some(n) if n > 0 => n as usize,
+        Some(_) => meta.ctx, // -1 or 0 from WebUI means unlimited (clamped to ctx in worker)
+        None => st.cfg.default_max_tokens,
+    };
     let stop = parse_stop(req.stop.as_ref());
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -1597,6 +1607,7 @@ async fn anthropic_messages(
         top_p: req.top_p.unwrap_or(def.top_p),
         top_k: req.top_k.unwrap_or(def.top_k),
         seed: unix_ts() ^ 0x2545_f491,
+        ..def
     };
     let max_tokens = req.max_tokens.unwrap_or(st.cfg.default_max_tokens);
     let stop = req.stop_sequences.unwrap_or_default();
