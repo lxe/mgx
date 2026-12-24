@@ -19,8 +19,8 @@ use axum::Router;
 use base64::Engine as _;
 use mgx_core::chat::{
     extract_tool_param_schemas, render_chat_prompt, render_chat_prompt_with_tools, ChatMessage,
-    ReasoningEffort, StreamSegmentParser, ToolCall, ToolParamSchemas, IMG_SENTINEL, TOK_EOS,
-    TOK_EOT, TOK_IMAGE_END, TOK_IMAGE_START, TOK_PATCH,
+    ReasoningEffort, StreamSegmentParser, ToolCall, ToolParamSchemas, IMG_SENTINEL, TOK_EOM,
+    TOK_EOS, TOK_EOT, TOK_IMAGE_END, TOK_IMAGE_START, TOK_MESSAGE, TOK_PATCH, TOK_START,
 };
 use mgx_core::vision::{image_prefix_tag, EncodedImage, ImageInput};
 use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
@@ -365,6 +365,7 @@ fn run_single_job(
     };
     let mut parser =
         StreamSegmentParser::with_tool_schemas(job.force_user_recipient, job.tool_schemas.clone());
+    let mut dec_stream = tok.decode_stream(false);
 
     let mut acc_content = String::new();
     let mut completion_tokens = 0usize;
@@ -374,10 +375,19 @@ fn run_single_job(
 
     let mut check_stop_and_emit = |tid: u32| -> bool {
         let is_end = tid == TOK_EOS || tid == TOK_EOT;
-        let piece = if is_end {
+        let is_ctrl = is_end || tid == TOK_START || tid == TOK_EOM || tid == TOK_MESSAGE;
+        let piece = if is_ctrl {
+            dec_stream = tok.decode_stream(false);
             String::new()
         } else {
-            tok.decode(&[tid], false).unwrap_or_default()
+            match dec_stream.step(tid) {
+                Ok(Some(s)) => s,
+                Ok(None) => String::new(),
+                Err(_) => {
+                    dec_stream = tok.decode_stream(false);
+                    tok.decode(&[tid], false).unwrap_or_default()
+                }
+            }
         };
         let d = parser.push(tid, &piece);
         if !d.content.is_empty() {
@@ -1010,6 +1020,7 @@ async fn list_models(State(st): State<Arc<AppState>>) -> Response {
                 "created": created,
                 "owned_by": "mgx",
                 "context_window": m.ctx,
+                "context_length": m.ctx,
                 "capabilities": {
                     "vision": m.has_vision,
                     "dflash2": m.has_dflash2,
@@ -1782,8 +1793,10 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
         .route("/models/sse", get(models_sse))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/tools", get(no_tools))
         .route("/v1/tools", get(no_tools))
         .route("/v1/streams", get(no_streams))
+        .route("/v1/streams/lookup", post(no_streams))
         .fallback(get(webui_asset))
         .with_state(st.clone());
 

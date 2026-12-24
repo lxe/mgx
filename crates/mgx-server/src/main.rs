@@ -1,6 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mgx_core::chat::{render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT};
+use mgx_core::chat::{
+    render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOM, TOK_EOS,
+    TOK_EOT, TOK_MESSAGE, TOK_START,
+};
 use mgx_core::MgxFile;
 use mgx_server::backend::{Topology, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use mgx_server::sampling::{
@@ -851,11 +854,25 @@ fn run(cli: Cli) -> Result<()> {
                 sample_from_dist(&p0, rng.next_f32())
             };
             let mut parser = StreamSegmentParser::new(no_think);
+            let mut dec_stream = tok.decode_stream(false);
             let mut emit = |tid: u32| -> bool {
                 if tid == TOK_EOS || tid == TOK_EOT {
                     return true;
                 }
-                let piece = tok.decode(&[tid], false).unwrap_or_default();
+                let is_ctrl = tid == TOK_START || tid == TOK_EOM || tid == TOK_MESSAGE;
+                let piece = if is_ctrl {
+                    dec_stream = tok.decode_stream(false);
+                    String::new()
+                } else {
+                    match dec_stream.step(tid) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => String::new(),
+                        Err(_) => {
+                            dec_stream = tok.decode_stream(false);
+                            tok.decode(&[tid], false).unwrap_or_default()
+                        }
+                    }
+                };
                 let d = parser.push(tid, &piece);
                 if !d.reasoning.is_empty() {
                     eprint!("{}", d.reasoning);
