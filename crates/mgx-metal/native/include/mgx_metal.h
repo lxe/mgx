@@ -296,6 +296,18 @@ int mgx_metal_engram_set_step(
 
 uint64_t mgx_metal_engram_vram_bytes(const MgxMetalHandle* h);
 
+// ---- Runtime Orthogonal Control Vector Projection (h -= scale * (h . v_l) * v_l) ----
+int mgx_metal_cvec_init(
+    MgxMetalHandle* h,
+    const float*    dirs_f32,   // [n_layers * hidden_size] unit-normalized directions
+    const uint8_t*  layer_mask, // [n_layers] 1 if active for layer l, 0 otherwise
+    int32_t         n_layers,
+    int32_t         hidden_size,
+    float           scale
+);
+
+void mgx_metal_cvec_set_scale(MgxMetalHandle* h, float scale);
+
 #ifdef __cplusplus
 }
 #endif

@@ -26,6 +26,7 @@ struct NormParams {
     float    eps1;
     uint32_t has_next_norm;
     uint32_t norm_last_only;
+    float    cvec_scale;
 };
 
 struct SwiGluParams {
@@ -273,6 +274,15 @@ struct EngramState {
     id<MTLBuffer> v_buf    = nil; // private [576, 6656] bf16
 };
 
+struct CvecState {
+    bool                 ready = false;
+    float                scale = 0.0f;
+    uint32_t             n_layers = 0;
+    uint32_t             hidden_size = 0;
+    std::vector<uint8_t> mask;
+    id<MTLBuffer>        dirs = nil; // [n_layers * H] f32
+};
+
 struct Engine {
     MetalCtx      mtl;
     MgxTargetDesc desc{};
@@ -314,6 +324,7 @@ struct Engine {
     DFlashState df;
     VisionState vis;
     EngramState engram;
+    CvecState   cvec;
 
     inline void encode_engram_l1_graft(
         __unsafe_unretained id<MTLComputeCommandEncoder> enc,
@@ -801,7 +812,7 @@ int mgx_metal_forward(
 
         // 1. Parameter-free embedding RMSNorm + Layer 0 input_norm + group-256 sum
         {
-            NormParams ep{H, m, e.desc.rms_norm_eps, 0.0f, 0u, 0u};
+            NormParams ep{H, m, e.desc.rms_norm_eps, 0.0f, 0u, 0u, 0.0f};
             e.mtl.set_pso(enc, PSO_EMBED_NORM_BF16);
             e.mtl.set_buf(enc, e.h_res, 0, 0);
             e.mtl.set_bytes(enc, &ep, sizeof(ep), 1);
@@ -948,7 +959,7 @@ int mgx_metal_forward(
 
             // 2e. Fused PostAttnNorm + Residual + PreFFNNorm + group-256 sum!
             {
-                NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, 1u, 0u};
+                NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, 1u, 0u, 0.0f};
                 e.mtl.set_pso(enc, PSO_POSTNORM_RES_PRENORM_GSUM);
                 e.mtl.set_buf(enc, e.h_res, 0, 0);
                 e.mtl.set_buf(enc, e.sub_out, 0, 1);
@@ -957,6 +968,7 @@ int mgx_metal_forward(
                 e.mtl.set_buf(enc, e.x_norm, 0, 4);
                 e.mtl.set_buf(enc, e.x_gsum, 0, 5);
                 e.mtl.set_bytes(enc, &np, sizeof(np), 6);
+                e.mtl.set_buf(enc, lw.post_attn_norm, 0, 7);
                 e.mtl.disp_tg(enc, MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
             }
             if (do_ov && l == 50u) {
@@ -1005,8 +1017,9 @@ int mgx_metal_forward(
                 has_next = 1u;
                 norm_last_only = (m > 64u) ? 1u : 0u;
             }
+            const bool do_cvec = e.cvec.ready && (e.cvec.scale != 0.0f) && (l < e.cvec.mask.size()) && (e.cvec.mask[l] != 0u);
             {
-                NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, has_next, norm_last_only};
+                NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, has_next, norm_last_only, do_cvec ? e.cvec.scale : 0.0f};
                 e.mtl.set_pso(enc, PSO_POSTNORM_RES_PRENORM_GSUM);
                 e.mtl.set_buf(enc, e.h_res, 0, 0);
                 e.mtl.set_buf(enc, e.sub_out, 0, 1);
@@ -1015,6 +1028,11 @@ int mgx_metal_forward(
                 e.mtl.set_buf(enc, e.x_norm, 0, 4);
                 e.mtl.set_buf(enc, e.x_gsum, 0, 5);
                 e.mtl.set_bytes(enc, &np, sizeof(np), 6);
+                if (do_cvec) {
+                    e.mtl.set_buf(enc, e.cvec.dirs, size_t(l) * size_t(H) * 4u, 7);
+                } else {
+                    e.mtl.set_buf(enc, lw.post_ffn_norm, 0, 7);
+                }
                 e.mtl.disp_tg(enc, MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
             }
             e.mtl.barrier(enc);
@@ -1219,7 +1237,7 @@ int mgx_metal_profile(
             e.encode_fq4_linear(enc, lw.o_proj, e.x_norm, 0, e.x_gsum, 0, e.sub_out, 0, m, 0, 0, nil, 0, true);
         });
         time_stage(5, [&](id<MTLComputeCommandEncoder> enc) {
-            NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, 1u, 0u};
+            NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, 1u, 0u, 0.0f};
             e.mtl.set_pso(enc, PSO_POSTNORM_RES_PRENORM_GSUM);
             e.mtl.set_buf(enc, e.h_res, 0, 0);
             e.mtl.set_buf(enc, e.sub_out, 0, 1);
@@ -1228,6 +1246,7 @@ int mgx_metal_profile(
             e.mtl.set_buf(enc, e.x_norm, 0, 4);
             e.mtl.set_buf(enc, e.x_gsum, 0, 5);
             e.mtl.set_bytes(enc, &np, sizeof(np), 6);
+            e.mtl.set_buf(enc, lw.post_attn_norm, 0, 7);
             e.mtl.disp_tg(enc, MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
         });
         time_stage(6, [&](id<MTLComputeCommandEncoder> enc) {
@@ -1249,7 +1268,8 @@ int mgx_metal_profile(
         time_stage(9, [&](id<MTLComputeCommandEncoder> enc) {
             id<MTLBuffer> next_w = (l + 1u < n_layers) ? e.layers[l + 1u].input_norm : e.final_norm;
             uint32_t norm_last_only = (l + 1u == n_layers && m > 64u) ? 1u : 0u;
-            NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, 1u, norm_last_only};
+            const bool do_cvec = e.cvec.ready && (e.cvec.scale != 0.0f) && (l < e.cvec.mask.size()) && (e.cvec.mask[l] != 0u);
+            NormParams np{H, m, e.desc.post_norm_eps, e.desc.rms_norm_eps, 1u, norm_last_only, do_cvec ? e.cvec.scale : 0.0f};
             e.mtl.set_pso(enc, PSO_POSTNORM_RES_PRENORM_GSUM);
             e.mtl.set_buf(enc, e.h_res, 0, 0);
             e.mtl.set_buf(enc, e.sub_out, 0, 1);
@@ -1258,6 +1278,11 @@ int mgx_metal_profile(
             e.mtl.set_buf(enc, e.x_norm, 0, 4);
             e.mtl.set_buf(enc, e.x_gsum, 0, 5);
             e.mtl.set_bytes(enc, &np, sizeof(np), 6);
+            if (do_cvec) {
+                e.mtl.set_buf(enc, e.cvec.dirs, size_t(l) * size_t(H) * 4u, 7);
+            } else {
+                e.mtl.set_buf(enc, lw.post_ffn_norm, 0, 7);
+            }
             e.mtl.disp_tg(enc, MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
         });
     }
@@ -2353,6 +2378,31 @@ int mgx_metal_engram_set_step(
 
 uint64_t mgx_metal_engram_vram_bytes(const MgxMetalHandle* h) {
     return h->eng.engram.vram_bytes;
+}
+
+int mgx_metal_cvec_init(
+    MgxMetalHandle* h,
+    const float*    dirs_f32,
+    const uint8_t*  layer_mask,
+    int32_t         n_layers,
+    int32_t         hidden_size,
+    float           scale
+) {
+    auto& e = h->eng;
+    if (!dirs_f32 || !layer_mask || n_layers <= 0 || hidden_size <= 0) return -1;
+    const size_t bytes = size_t(n_layers) * size_t(hidden_size) * sizeof(float);
+    e.cvec.dirs = e.mtl.upload_private_ro(dirs_f32, bytes);
+    if (!e.cvec.dirs) return -1;
+    e.cvec.mask.assign(layer_mask, layer_mask + size_t(n_layers));
+    e.cvec.n_layers = uint32_t(n_layers);
+    e.cvec.hidden_size = uint32_t(hidden_size);
+    e.cvec.scale = scale;
+    e.cvec.ready = true;
+    return 0;
+}
+
+void mgx_metal_cvec_set_scale(MgxMetalHandle* h, float scale) {
+    h->eng.cvec.scale = scale;
 }
 
 } // extern "C"

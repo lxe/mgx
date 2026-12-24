@@ -5,6 +5,7 @@
 //! SuffixDrafterV5, and wide BurstEdit) to run natively on Apple M5 Ultra with zero duplication!
 
 use anyhow::{bail, Result};
+use mgx_core::cvec::ControlVector;
 use mgx_core::engram::{EngramAdapterWeights, EngramL1Reader, ENGRAM_DIM};
 use mgx_core::vision::{
     compute_vision_geometry, hash_image_bytes, preprocess_image_bytes, EncodedImage, VisAttnTile,
@@ -360,6 +361,15 @@ mod ffi {
             alpha: f32,
         ) -> i32;
         pub fn mgx_metal_engram_vram_bytes(h: *const MgxMetalHandle) -> u64;
+        pub fn mgx_metal_cvec_init(
+            h: *mut MgxMetalHandle,
+            dirs_f32: *const f32,
+            layer_mask: *const u8,
+            n_layers: i32,
+            hidden_size: i32,
+            scale: f32,
+        ) -> i32;
+        pub fn mgx_metal_cvec_set_scale(h: *mut MgxMetalHandle, scale: f32);
     }
 
     #[repr(C)]
@@ -480,6 +490,7 @@ pub struct MgxEngine {
     engram: Option<EngramRuntime>,
     engram_history: Vec<u32>,
     last_tree_tokens: [u32; 16],
+    has_cvec: bool,
 }
 
 #[cfg(feature = "metal")]
@@ -691,6 +702,7 @@ impl MgxEngine {
             engram: None,
             engram_history: Vec::with_capacity(4096),
             last_tree_tokens: [0u32; 16],
+            has_cvec: false,
         })
     }
 
@@ -754,6 +766,47 @@ impl MgxEngine {
 
     pub fn has_engram_graft(&self) -> bool {
         self.engram.is_some()
+    }
+
+    pub fn attach_cvec(&mut self, cvec_path: &std::path::Path, scale: f32) -> Result<()> {
+        let cv = ControlVector::load_gguf(cvec_path, self.cfg.num_hidden_layers, self.cfg.hidden_size)?;
+        let rc = unsafe {
+            ffi::mgx_metal_cvec_init(
+                self.handle,
+                cv.dirs_f32.as_ptr(),
+                cv.layer_mask.as_ptr(),
+                cv.n_layers as i32,
+                cv.hidden_size as i32,
+                scale,
+            )
+        };
+        if rc != 0 {
+            bail!("mgx_metal_cvec_init failed");
+        }
+        if unsafe { ffi::mgx_metal_commit_residency(self.handle) } != 0 {
+            bail!("failed re-committing Metal residency set after cvec load");
+        }
+        let kb = (cv.dirs_f32.len() * 4) as f64 / 1024.0;
+        eprintln!(
+            "[mgx-metal] Control vector loaded: {} ({}/{} layers, {:.1} KiB, project scale={:.2})",
+            cvec_path.display(),
+            cv.n_active,
+            cv.n_layers,
+            kb,
+            scale
+        );
+        self.has_cvec = true;
+        Ok(())
+    }
+
+    pub fn set_cvec_scale(&mut self, scale: f32) {
+        if self.has_cvec {
+            unsafe { ffi::mgx_metal_cvec_set_scale(self.handle, scale) };
+        }
+    }
+
+    pub fn has_cvec(&self) -> bool {
+        self.has_cvec
     }
 
     pub fn sync_prefix_tokens(&mut self, prefix: &[u32]) {

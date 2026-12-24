@@ -36,6 +36,7 @@ struct NormParams {
     float eps1;
     uint  has_next_norm;
     uint  norm_last_only;
+    float cvec_scale;
 };
 
 // Parameter-free RMSNorm on BF16 token embeddings: x = bf16(x * rsqrt(mean(x^2) + eps))
@@ -120,8 +121,10 @@ kernel void rmsnorm_bf16_gsum(
     }
 }
 
-// FUSED PostNorm(sub_out) + Residual -> h_res AND Next PreNorm(h_res) -> x_norm + x_gsum!
+// FUSED PostNorm(sub_out) + Residual -> h_res (+ optional orthogonal cvec projection) AND Next PreNorm(h_res) -> x_norm + x_gsum!
 // Eliminates 104 full-chip GPU barriers per forward step on M5 Ultra!
+// When P.cvec_scale == 0.0f: zero extra memory reads, 100% bit-exact to stock.
+// When P.cvec_scale != 0.0f: projects out unit direction v (`h -= (scale * dot(h, v)) * v`) before next PreNorm.
 // Grid: (M, 1, 1), TG: (256, 1, 1) (8 SGs)
 kernel void postnorm_res_prenorm_gsum(
     device bfloat*       h_res     [[buffer(0)]],
@@ -131,6 +134,7 @@ kernel void postnorm_res_prenorm_gsum(
     device bfloat*       x_norm    [[buffer(4)]],
     device float*        x_gsum    [[buffer(5)]],
     constant NormParams& P         [[buffer(6)]],
+    device const float*  cvec_dir  [[buffer(7)]],
     uint tid  [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -157,17 +161,46 @@ kernel void postnorm_res_prenorm_gsum(
     tot_post = simd_sum(tot_post);
     float inv_post = rsqrt(tot_post / float(H) + P.eps0);
 
-    // Pass 2: Apply post_w, add to residual, write h_res, and accumulate ss_pre!
+    // Pass 2: Apply post_w, add to residual, write h_res; accumulate ss_pre (or dot_v if cvec active)
     float ss_pre = 0.0f;
-    for (uint v = tid; v < n4; v += 256u) {
-        float4 sv = float4(reinterpret_cast<device const bfloat4*>(srow)[v]);
-        float4 pw = reinterpret_cast<device const float4*>(post_w)[v];
-        float4 rv = float4(reinterpret_cast<device const bfloat4*>(rrow)[v]);
-        bfloat4 normed = bfloat4(sv * inv_post * pw);
-        bfloat4 rnew   = bfloat4(rv + float4(normed));
-        reinterpret_cast<device bfloat4*>(rrow)[v] = rnew;
-        float4 fr = float4(rnew);
-        ss_pre += dot(fr, fr);
+    if (P.cvec_scale == 0.0f) {
+        for (uint v = tid; v < n4; v += 256u) {
+            float4 sv = float4(reinterpret_cast<device const bfloat4*>(srow)[v]);
+            float4 pw = reinterpret_cast<device const float4*>(post_w)[v];
+            float4 rv = float4(reinterpret_cast<device const bfloat4*>(rrow)[v]);
+            bfloat4 normed = bfloat4(sv * inv_post * pw);
+            bfloat4 rnew   = bfloat4(rv + float4(normed));
+            reinterpret_cast<device bfloat4*>(rrow)[v] = rnew;
+            float4 fr = float4(rnew);
+            ss_pre += dot(fr, fr);
+        }
+    } else {
+        float dot_v = 0.0f;
+        for (uint v = tid; v < n4; v += 256u) {
+            float4 sv = float4(reinterpret_cast<device const bfloat4*>(srow)[v]);
+            float4 pw = reinterpret_cast<device const float4*>(post_w)[v];
+            float4 rv = float4(reinterpret_cast<device const bfloat4*>(rrow)[v]);
+            float4 dv = reinterpret_cast<device const float4*>(cvec_dir)[v];
+            bfloat4 normed = bfloat4(sv * inv_post * pw);
+            bfloat4 rnew   = bfloat4(rv + float4(normed));
+            reinterpret_cast<device bfloat4*>(rrow)[v] = rnew;
+            dot_v += dot(float4(rnew), dv);
+        }
+        dot_v = simd_sum(dot_v);
+        if (lane == 0u) smem[sg] = dot_v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_dot = (lane < 8u) ? smem[lane] : 0.0f;
+        tot_dot = simd_sum(tot_dot);
+        float proj = P.cvec_scale * tot_dot;
+
+        for (uint v = tid; v < n4; v += 256u) {
+            float4 rv = float4(reinterpret_cast<device const bfloat4*>(rrow)[v]);
+            float4 dv = reinterpret_cast<device const float4*>(cvec_dir)[v];
+            bfloat4 rproj = bfloat4(rv - proj * dv);
+            reinterpret_cast<device bfloat4*>(rrow)[v] = rproj;
+            float4 fr = float4(rproj);
+            ss_pre += dot(fr, fr);
+        }
     }
 
     if (!P.has_next_norm) return;

@@ -63,6 +63,15 @@ enum Cmd {
         /// Speculative decoding mode: ze (exact Verify-16 Tree + ZE, default), mze (monotone ZE), or linear
         #[arg(long, default_value = "ze")]
         spec_mode: String,
+        /// Optional runtime orthogonal control vector GGUF (e.g. alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction.gguf)
+        #[arg(long)]
+        cvec: Option<PathBuf>,
+        /// Orthogonal projection scale for --cvec (1.0 = full projection, 0.0 = off)
+        #[arg(long, default_value_t = 1.0)]
+        cvec_scale: f32,
+        /// Zero-RAM virtual model alias for --cvec (defaults to `<model-name>-Uncensored` while keeping primary stock; pass `none` to apply directly to primary)
+        #[arg(long)]
+        cvec_alias: Option<String>,
         #[arg(long)]
         webui_dir: Option<PathBuf>,
         /// Additional resident model(s) routed via request `model` field (0 ms switching, independent KV cache).
@@ -169,6 +178,12 @@ enum Cmd {
         /// Layer-1 Engram graft scale (1.0 = calibrated default, 0.0 = bit-exact off-switch)
         #[arg(long, default_value_t = 1.0)]
         engram_alpha: f32,
+        /// Optional runtime orthogonal control vector GGUF (e.g. refusal-direction.gguf)
+        #[arg(long)]
+        cvec: Option<PathBuf>,
+        /// Orthogonal projection scale for --cvec (1.0 = full projection, 0.0 = off)
+        #[arg(long, default_value_t = 1.0)]
+        cvec_scale: f32,
     },
     /// Paired alpha=0.0 vs alpha=1.0 Layer-1 Engram graft verification + Factual/Code QA shootout
     EvalEngram {
@@ -281,6 +296,9 @@ fn run(cli: Cli) -> Result<()> {
             no_think,
             burst_edit,
             spec_mode,
+            cvec,
+            cvec_scale,
+            cvec_alias,
             webui_dir,
             extra_models,
         } => {
@@ -307,6 +325,24 @@ fn run(cli: Cli) -> Result<()> {
             if let (Some(gpath), Some(tdir)) = (&engram_graft, &engram_tables) {
                 eng.attach_engram_graft(gpath, tdir, engram_alpha, tok_json)?;
             }
+            let (primary_cvec_scale, primary_cvec_aliases) = if let Some(cpath) = &cvec {
+                let direct_mode = cvec_alias
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+                if direct_mode {
+                    eng.attach_cvec(cpath, cvec_scale)?;
+                    (cvec_scale, Vec::new())
+                } else {
+                    // Load at scale=0.0 for primary stock model and expose a zero-RAM alias at `cvec_scale`!
+                    eng.attach_cvec(cpath, 0.0)?;
+                    let alias = cvec_alias
+                        .clone()
+                        .unwrap_or_else(|| format!("{model_name}-Uncensored"));
+                    (0.0, vec![(alias, cvec_scale)])
+                }
+            } else {
+                (0.0, Vec::new())
+            };
             let cfg = ServeConfig {
                 model_name: model_name.clone(),
                 host,
@@ -327,6 +363,8 @@ fn run(cli: Cli) -> Result<()> {
                 has_dflash2: eng.has_dflash2(),
                 has_vision: eng.supports_vision(),
                 has_engram: eng.has_engram_graft(),
+                cvec_scale: primary_cvec_scale,
+                cvec_aliases: primary_cvec_aliases,
                 eng,
                 tok,
                 ctx,
@@ -378,6 +416,8 @@ fn run(cli: Cli) -> Result<()> {
                     has_dflash2: e_eng.has_dflash2(),
                     has_vision: e_eng.supports_vision(),
                     has_engram: e_eng.has_engram_graft(),
+                    cvec_scale: 0.0,
+                    cvec_aliases: Vec::new(),
                     eng: e_eng,
                     tok: e_tok,
                     ctx: m_ctx,
@@ -798,6 +838,8 @@ fn run(cli: Cli) -> Result<()> {
             engram_graft,
             engram_tables,
             engram_alpha,
+            cvec,
+            cvec_scale,
         } => {
             let mgx = MgxFile::open(&model)?;
             let tok_json = mgx
@@ -813,6 +855,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let (Some(gpath), Some(tdir)) = (&engram_graft, &engram_tables) {
                 eng.attach_engram_graft(gpath, tdir, engram_alpha, tok_json)?;
+            }
+            if let Some(cpath) = &cvec {
+                eng.attach_cvec(cpath, cvec_scale)?;
             }
 
             let eff = ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);

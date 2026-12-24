@@ -66,11 +66,18 @@ pub struct ResidentModel {
     pub has_dflash2: bool,
     pub has_vision: bool,
     pub has_engram: bool,
+    /// Control-vector projection scale applied when routing to `id` (0.0 = stock).
+    pub cvec_scale: f32,
+    /// Optional zero-RAM virtual aliases sharing this engine slot with a different `cvec_scale`
+    /// (e.g. `("Muse-Glimmer-1.5-30B-Uncensored", 1.0)`).
+    pub cvec_aliases: Vec<(String, f32)>,
 }
 
 #[derive(Debug, Clone)]
 struct ModelMeta {
     id: String,
+    slot_idx: usize,
+    cvec_scale: f32,
     tok: Arc<Tokenizer>,
     ctx: usize,
     default_effort: ReasoningEffort,
@@ -114,7 +121,9 @@ enum StreamEvent {
 }
 
 struct GenJob {
-    model_idx: usize,
+    slot_idx: usize,
+    model_id: String,
+    cvec_scale: f32,
     prompt_ids: Vec<u32>,
     images: Vec<ImageInput>,
     max_tokens: usize,
@@ -176,9 +185,9 @@ fn req_id(prefix: &str) -> String {
 }
 
 struct WorkerSlot {
-    id: String,
     eng: MgxEngine,
     tok: Arc<Tokenizer>,
+    active_cvec_scale: f32,
     cached_tokens: Vec<u32>,
     suffix_drafter: SuffixDrafterV5,
 }
@@ -186,7 +195,7 @@ struct WorkerSlot {
 /// Spawn the dedicated OS thread owning all resident `MgxEngine` instances (CUDA/Metal thread-affine).
 /// Each resident model retains its own independent KV prefix cache and SuffixDrafterV5 for 0 ms switching!
 fn spawn_engine_worker(
-    models: Vec<(String, MgxEngine, Arc<Tokenizer>)>,
+    models: Vec<(MgxEngine, Arc<Tokenizer>, f32)>,
     burst_edit: bool,
     spec_mode: SpecMode,
     stats: Arc<Mutex<LiveStats>>,
@@ -195,22 +204,28 @@ fn spawn_engine_worker(
     std::thread::spawn(move || {
         let mut slots: Vec<WorkerSlot> = models
             .into_iter()
-            .map(|(id, eng, tok)| {
+            .map(|(eng, tok, init_cvec_scale)| {
                 let suffix_drafter = SuffixDrafterV5::new(tok.clone());
                 WorkerSlot {
-                    id,
                     eng,
                     tok,
+                    active_cvec_scale: init_cvec_scale,
                     cached_tokens: Vec::new(),
                     suffix_drafter,
                 }
             })
             .collect();
         while let Some(job) = rx.blocking_recv() {
-            let idx = job.model_idx.min(slots.len().saturating_sub(1));
+            let idx = job.slot_idx.min(slots.len().saturating_sub(1));
             let slot = &mut slots[idx];
+            if (slot.active_cvec_scale - job.cvec_scale).abs() > 1e-6 {
+                slot.eng.set_cvec_scale(job.cvec_scale);
+                slot.eng.reset();
+                slot.cached_tokens.clear();
+                slot.active_cvec_scale = job.cvec_scale;
+            }
             if let Ok(mut st) = stats.lock() {
-                st.active_model = slot.id.clone();
+                st.active_model = job.model_id.clone();
             }
             let res = run_single_job(
                 &mut slot.eng,
@@ -1025,6 +1040,7 @@ async fn list_models(State(st): State<Arc<AppState>>) -> Response {
                     "vision": m.has_vision,
                     "dflash2": m.has_dflash2,
                     "engram": m.has_engram,
+                    "cvec": m.cvec_scale != 0.0,
                 },
                 "status": { "value": "loaded" }
             })
@@ -1191,8 +1207,10 @@ async fn chat_completions(
     State(st): State<Arc<AppState>>,
     axum::Json(req): axum::Json<ChatReq>,
 ) -> Response {
-    let (model_idx, meta) = st.resolve_model(req.model.as_deref());
+    let (_, meta) = st.resolve_model(req.model.as_deref());
     let model = meta.id.clone();
+    let slot_idx = meta.slot_idx;
+    let cvec_scale = meta.cvec_scale;
     let (msgs, images) = match parse_openai_messages(&req.messages, meta.has_vision) {
         Ok(v) => v,
         Err(e) => {
@@ -1259,7 +1277,9 @@ async fn chat_completions(
     if st
         .job_tx
         .send(GenJob {
-            model_idx,
+            slot_idx,
+            model_id: model.clone(),
+            cvec_scale,
             prompt_ids,
             images,
             max_tokens,
@@ -1527,8 +1547,10 @@ async fn anthropic_messages(
     State(st): State<Arc<AppState>>,
     axum::Json(req): axum::Json<AnthropicReq>,
 ) -> Response {
-    let (model_idx, meta) = st.resolve_model(req.model.as_deref());
+    let (_, meta) = st.resolve_model(req.model.as_deref());
     let model = meta.id.clone();
+    let slot_idx = meta.slot_idx;
+    let cvec_scale = meta.cvec_scale;
     let mut msgs = Vec::new();
     if let Some(sys) = &req.system {
         let s = extract_text(sys);
@@ -1583,7 +1605,9 @@ async fn anthropic_messages(
     if st
         .job_tx
         .send(GenJob {
-            model_idx,
+            slot_idx,
+            model_id: model.clone(),
+            cvec_scale,
             prompt_ids,
             images,
             max_tokens,
@@ -1744,12 +1768,14 @@ async fn anthropic_messages(
 
 pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()> {
     anyhow::ensure!(!resident.is_empty(), "serve requires at least one loaded model");
-    let mut metas = Vec::with_capacity(resident.len());
+    let mut metas = Vec::new();
     let mut worker_models = Vec::with_capacity(resident.len());
-    for m in resident {
+    for (slot_idx, m) in resident.into_iter().enumerate() {
         let tok = Arc::new(m.tok);
         metas.push(ModelMeta {
             id: m.id.clone(),
+            slot_idx,
+            cvec_scale: m.cvec_scale,
             tok: tok.clone(),
             ctx: m.ctx,
             default_effort: m.default_effort,
@@ -1757,7 +1783,20 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
             has_vision: m.has_vision,
             has_engram: m.has_engram,
         });
-        worker_models.push((m.id, m.eng, tok));
+        for (alias_id, alias_scale) in m.cvec_aliases {
+            metas.push(ModelMeta {
+                id: alias_id,
+                slot_idx,
+                cvec_scale: alias_scale,
+                tok: tok.clone(),
+                ctx: m.ctx,
+                default_effort: m.default_effort,
+                has_dflash2: m.has_dflash2,
+                has_vision: m.has_vision,
+                has_engram: m.has_engram,
+            });
+        }
+        worker_models.push((m.eng, tok, m.cvec_scale));
     }
 
     let stats = Arc::new(Mutex::new(LiveStats {
@@ -1771,8 +1810,8 @@ pub async fn serve(cfg: ServeConfig, resident: Vec<ResidentModel>) -> Result<()>
         .iter()
         .map(|m| {
             format!(
-                "{}(ctx={},df2={},vis={},eng={})",
-                m.id, m.ctx, m.has_dflash2, m.has_vision, m.has_engram
+                "{}(ctx={},df2={},vis={},eng={},cvec={:.2})",
+                m.id, m.ctx, m.has_dflash2, m.has_vision, m.has_engram, m.cvec_scale
             )
         })
         .collect();

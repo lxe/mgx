@@ -2474,6 +2474,13 @@ impl MgxEngine {
     pub fn has_engram_graft(&self) -> bool {
         false
     }
+    pub fn attach_cvec(&mut self, _cvec_path: &std::path::Path, _scale: f32) -> Result<()> {
+        bail!("control vector projection is currently implemented on the Metal 4.1 backend (--features metal)")
+    }
+    pub fn set_cvec_scale(&mut self, _scale: f32) {}
+    pub fn has_cvec(&self) -> bool {
+        false
+    }
     pub fn sync_prefix_tokens(&mut self, _prefix: &[u32]) {}
 
     pub fn encode_patches_raw(
